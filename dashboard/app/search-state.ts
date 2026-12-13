@@ -43,8 +43,13 @@ export function selectTimeRange(state: SearchState, range: RangeId): SearchState
 }
 
 /** Zooms into a histogram bucket and resets pagination to the first page. */
-export function zoomToBucket(state: SearchState, from: number, bucketMs: number): SearchState {
-  return { ...state, range: 'custom', custom: { from, to: from + bucketMs - 1 }, offset: 0 };
+export function zoomToBucket(state: SearchState, start: number, bucketMs: number,
+  bounds?: { from: number | null; to: number | null },
+): SearchState {
+  const end = start + bucketMs - 1;
+  const from = Math.max(start, bounds?.from ?? start);
+  const to = Math.min(end, bounds?.to ?? end);
+  return { ...state, range: 'custom', custom: { from, to }, offset: 0 };
 }
 
 const FIELD_ALIAS_GROUPS: Record<string, string[]> = {
@@ -67,10 +72,14 @@ function splitPipePrefix(query: string): [string, string | null] {
 export function withFilter(query: string, field: string, value: string): string {
   const [head, pipe] = splitPipePrefix(query);
   const aliases = FIELD_ALIAS_GROUPS[field] ?? [field];
-  const pattern = new RegExp(`(^|\\s)-?(?:${aliases.join('|')}):(?:"[^"]*"|\\S+)`, 'gi');
-  let cleaned = head.replace(pattern, ' ');
-  if (field === 'outcome') cleaned = cleaned.replace(/(^|\s)-?(?:failed|failure)(?=\s|$)/gi, ' ');
-  cleaned = cleaned.replace(/\s+/g, ' ').trim();
+  // Split only on unquoted whitespace, retaining the original quoted text.
+  // Whole-token matching keeps filter-shaped words inside phrases literal.
+  const tokens = head.match(/(?:[^\s"]|"[^"]*(?:"|$))+/g) ?? [];
+  const cleaned = tokens.filter((token) => {
+    const bare = token.replace(/^-/, '').toLowerCase();
+    if (field === 'outcome' && /^(?:failed|failure)$/.test(bare)) return false;
+    return !aliases.some((alias) => bare.startsWith(`${alias}:`));
+  }).join(' ');
   const formatted = /[\s|]/.test(value) ? `"${value.replace(/"/g, '')}"` : value;
   const nextHead = `${cleaned} ${field}:${formatted}`.trim();
   return pipe ? `${nextHead} ${pipe.trim()}` : nextHead;
@@ -78,9 +87,13 @@ export function withFilter(query: string, field: string, value: string): string 
 
 /** Formats histogram and timechart bucket labels, including time of day for sub-day spans. */
 export function bucketLabel(t: number, bucketMs = 86_400_000): string {
-  return bucketMs < 86_400_000
-    ? new Date(t).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })
-    : new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  // Search groups whole days at UTC midnight, regardless of the viewer's zone.
+  const start = new Date(t);
+  if (bucketMs % 86_400_000 === 0) {
+    return start.toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' }) + ' UTC';
+  }
+  if (bucketMs > 86_400_000) return start.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  return start.toLocaleString(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
 }
 
 /** Clears the custom histogram zoom back to the default 7d window and resets pagination. */

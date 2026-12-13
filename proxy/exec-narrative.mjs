@@ -309,6 +309,7 @@ function splitShell(text, lonePipe = false) {
 /** `grep`/`rg` in words: the actual text searched for, and where. The bare
  * phrase "a pattern" is never an answer -- it tells the reader nothing. */
 function describeSearch(words) {
+  const cmd = words[0];
   const args = words.slice(1);
   if (args.includes('--files')) {
     const where = args.find((arg) => !arg.startsWith('-'));
@@ -328,8 +329,19 @@ function describeSearch(words) {
     if (pattern == null) pattern = arg; else places.push(arg);
   }
   if (!pattern) return 'searched the contents of files';
-  const onlyNames = args.some((arg) => arg === '-l' || arg === '--files-with-matches' || /^-[a-z]*l/.test(arg));
+  const onlyNames = args.some((arg) => arg === '-l' || arg === '--files-with-matches' || /^-[A-Za-z]*l/.test(arg));
+  // `-v` / `--invert-match` selects lines that do NOT match, so "searched for X" is wrong.
+  const inverted = args.some((arg) => arg === '-v' || arg === '--invert-match' || /^-[A-Za-z]*v[A-Za-z]*$/.test(arg));
   const where = places.length ? ` in ${places.map(shortPath).slice(0, 2).join(', ')}` : '';
+  if (inverted) return `${onlyNames ? 'found which files have lines not matching' : 'looked for lines not matching'} "${clip(pattern, 40)}"${where}`;
+  // `-L` / `--files-without-match` selects files that do NOT contain the
+  // pattern (the complement of `-l`). "searched for" is wrong in direction
+  // and granularity: it produced a file list, and they lack the pattern.
+  // Note: `rg -L` means --follow (symlinks), not --files-without-match, so
+  // restrict the short flag to the grep family only.
+  const isRg = cmd === 'rg';
+  const noMatch = args.some((arg) => arg === '--files-without-match' || (!isRg && (arg === '-L' || /^-[A-Za-z]*L[A-Za-z]*$/.test(arg))));
+  if (noMatch) return `found which files do not contain "${clip(pattern, 40)}"${where}`;
   return `${onlyNames ? 'found which files mention' : 'searched for'} "${clip(pattern, 40)}"${where}`;
 }
 
@@ -345,9 +357,20 @@ function describeFind(words) {
   const under = root ? ` under ${shortPath(root)}` : '';
   // `-delete` removes what matched, so the step is not only a look.
   const verb = args.includes('-delete') ? 'deleted' : 'looked for';
+  // `-type d` restricts matches to directories; say so rather than "files".
+  // Skip negated forms (`! -type d`, `-not -type d`) and compound expressions
+  // (`-type d -o -type f`) where the restriction no longer applies.
+  const typeAt = args.findIndex((arg) => arg === '-type');
+  const typeIsD = typeAt >= 0 && args[typeAt + 1] === 'd';
+  const typeNegated = typeAt > 0 && (args[typeAt - 1] === '!' || args[typeAt - 1] === '-not');
+  const multiType = args.filter((arg) => arg === '-type').length > 1;
+  // `-o`, `-or`, and `,` create compound expressions where -type d no longer
+  // restricts the whole query to directories (the OR branch may match files too).
+  const compound = args.some((arg) => arg === '-o' || arg === '-or' || arg === ',');
+  const kind = typeIsD && !typeNegated && !multiType && !compound ? 'folders' : 'files';
   const what = nameAt >= 0 && args[nameAt + 1]
-    ? `${verb} files named ${clip(args[nameAt + 1], 40)}${under}`
-    : `${verb} files${under}`;
+    ? `${verb} ${kind} named ${clip(args[nameAt + 1], 40)}${under}`
+    : `${verb} ${kind}${under}`;
   // `-exec`, `-execdir`, `-ok` and `-okdir` run a command on every match, so
   // calling the step a look would hide what it did. What that command is cannot
   // be settled here (`-exec grep -l` only reads), so it is named, not guessed.
@@ -408,6 +431,42 @@ export function attributeMarked(commands) {
     if (entry.marker_call_id && !entry.attribution?.call_id) entry.attribution = { call_id: entry.marker_call_id, parent_call_id: null, tier: 'mediated' };
   }
   return commands;
+}
+
+/** The words of `args` with every option (and any separate value it takes)
+ * dropped, in order: `--prefix app run build` becomes `['run', 'build']`. A
+ * package manager names its script after its options, so the first word is not
+ * always the script.
+ *
+ * Only options that really take a value are listed, and the short ones are
+ * listed per program where the two disagree: npm's `-w` names a workspace,
+ * pnpm's `-w` is the boolean `--workspace-root`, and `-r` is `--recursive` for
+ * both. Getting that wrong eats a real script name, which is the bug this
+ * helper exists to avoid. */
+const VALUED_OPTIONS = new Set([
+  '--prefix', '--dir', '--workspace', '--filter', '--filter-prod',
+  '--reporter', '--registry', '--cache', '--userconfig', '--tag', '--omit',
+  '--include', '--save-prefix', '--loglevel', '--depth', '--location', '--scope',
+]);
+const VALUED_SHORT_OPTIONS = {
+  npm: new Set(['-C', '-w', '-F']),
+  pnpm: new Set(['-C', '-F']),
+  yarn: new Set(['-C']),
+};
+function takesValue(arg, prog) {
+  if (arg.includes('=')) return false;        // `--prefix=app` carries its own value
+  if (VALUED_OPTIONS.has(arg)) return true;
+  return VALUED_SHORT_OPTIONS[prog]?.has(arg) === true;
+}
+function bareWords(args, prog) {
+  const words = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!arg.startsWith('-') || arg === '-') { words.push(arg); continue; }
+    // `--prefix app` takes the next word with it.
+    if (takesValue(arg, prog) && i + 1 < args.length && !args[i + 1].startsWith('-')) i += 1;
+  }
+  return words;
 }
 
 /**
@@ -498,11 +557,18 @@ function describeClause(clause) {
       return sub ? (GIT_PLAIN[sub] ?? `ran git ${sub}`) : null;
     }
     case 'npm': case 'yarn': case 'pnpm': {
-      const script = args[0] === 'run' ? args[1] : args[0];
+      // `npm --prefix app run build` names the script after its options, so an
+      // option that takes a value takes the value with it; reading the first
+      // word blindly called this "ran the --prefix script".
+      const words = bareWords(args, prog);
+      const script = words[0] === 'run' ? words[1] : words[0];
       if (!script) return null;
       if (script === 'install' || script === 'i' || script === 'ci' || script === 'add') return 'installed dependencies';
       if (script === 'test') return 'ran the test script';
-      if (prog === 'npm' && (script === 'exec' || script === 'x')) return args[1] ? `ran ${args[1]} (via npm exec)` : null;
+      if (prog === 'npm' && (script === 'exec' || script === 'x')) {
+        const at = words.indexOf(script);
+        return words[at + 1] ? `ran ${words[at + 1]} (via npm exec)` : null;
+      }
       return `ran the ${script} script`;
     }
     case 'npx': return first ? `ran ${first} (via npx)` : null;
@@ -538,7 +604,16 @@ function describeClause(clause) {
       const said = args.filter((arg) => arg !== '-n' && arg !== '-e').join(' ');
       return said ? `printed "${clip(said, 40)}"` : 'printed a blank line';
     }
-    case 'wc': return last ? `counted the ${hasFlag('w') ? 'words' : hasFlag('c') ? 'bytes' : 'lines'} in ${shortPath(last)}` : null;
+    case 'wc': {
+      if (!last) return null;
+      const what = hasFlag('w') || args.includes('--words') ? 'words'
+        : hasFlag('c') || args.includes('--bytes') ? 'bytes'
+          : hasFlag('m') || args.includes('--chars') ? 'characters'
+            : hasFlag('l') || args.includes('--lines') ? 'lines'
+              : hasFlag('L') || args.includes('--max-line-length') ? 'longest line length'
+                : 'lines, words and bytes';
+      return `counted the ${what} in ${shortPath(last)}`;
+    }
     case 'sed': return hasFlag('i') && plain.length >= 2 ? `edited ${shortPath(last)} with a find-and-replace` : null;
     case 'test': case '[': {
       const checked = args.filter((arg) => arg !== ']');

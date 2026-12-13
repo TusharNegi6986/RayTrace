@@ -51,6 +51,21 @@ test('RT-BUG-016: SearchView keeps selected range and resets offset when clearin
   assert.match(searchViewSource, /AbortController/);
 });
 
+test('whole-day buckets retain their UTC date west of Greenwich', async () => {
+  const { bucketLabel } = await import('../dashboard/app/search-state.ts');
+  const previous = process.env.TZ;
+  try {
+    process.env.TZ = 'America/Los_Angeles';
+    const start = Date.UTC(2026, 11, 8);
+    const date = new Date(start).toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' });
+    for (const days of [1, 7]) assert.equal(bucketLabel(start, days * 86_400_000), date + ' UTC');
+    assert.notEqual(bucketLabel(start, 3_600_000), bucketLabel(start + 3_600_000, 3_600_000));
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+});
+
 test('SearchView withFilter strips field aliases and bare failed tokens while keeping pipes', async () => {
   const { withFilter, bucketLabel } = await import('../dashboard/app/search-state.ts');
 
@@ -70,4 +85,76 @@ test('SearchView withFilter strips field aliases and bare failed tokens while ke
   const searchViewSource = readFileSync(new URL('../dashboard/app/search-view.tsx', import.meta.url), 'utf8');
   assert.match(searchViewSource, /result\.spanMs\s*\?\?/);
   assert.match(searchViewSource, /result\.agg === 'avg_duration' && row\.value == null/);
+});
+
+test('SearchView withFilter preserves quoted phrases verbatim when replacing outcome filters', async () => {
+  const { withFilter } = await import('../dashboard/app/search-state.ts');
+  const phrases = [
+    '"npm failed again"',
+    '"npm  failed  again"',
+    '"npm failure again"',
+    '"npm -failed -failure again"',
+    '"say status:failed outcome:failed please"',
+    '"failed" -"failure"',
+  ];
+  for (const phrase of phrases) {
+    assert.equal(withFilter(phrase, 'outcome', 'ok'), `${phrase} outcome:ok`);
+    assert.equal(
+      withFilter(`status:failed ${phrase} -outcome:"failed" FAILED -failure`, 'outcome', 'ok'),
+      `${phrase} outcome:ok`,
+    );
+  }
+});
+
+test('SearchView withFilter distinguishes quoted field-shaped text from actual aliases', async () => {
+  const { withFilter } = await import('../dashboard/app/search-state.ts');
+  for (const [field, alias, value] of [
+    ['outcome', 'status', 'ok'],
+    ['exit_code', 'exit', '1'],
+    ['http_status', 'http', '500'],
+    ['signature', 'sig', 'new signature'],
+    ['tool', 'tool', 'Read File'],
+  ]) {
+    const phrase = `"keep  ${alias}:old  ${field}:old"`;
+    const quotedValue = /\s/.test(value) ? `"${value}"` : value;
+    assert.equal(
+      withFilter(`${phrase} -${alias.toUpperCase()}:"old value" ${field}:old model:"Local  Model"`, field, value),
+      `${phrase} model:"Local  Model" ${field}:${quotedValue}`,
+    );
+  }
+});
+
+test('SearchView withFilter preserves quoted pipes and leaves aggregation text untouched', async () => {
+  const { withFilter } = await import('../dashboard/app/search-state.ts');
+  assert.equal(
+    withFilter('  "npm  failed | status:failed"  status:failed | stats  count by tool', 'outcome', 'ok'),
+    '"npm  failed | status:failed" outcome:ok | stats  count by tool',
+  );
+  assert.equal(
+    withFilter('file:"a | b.js" tool:Bash | timechart count by outcome span=1h', 'tool', 'Read File'),
+    'file:"a | b.js" tool:"Read File" | timechart count by outcome span=1h',
+  );
+  assert.equal(withFilter('', 'outcome', 'ok'), 'outcome:ok');
+});
+
+test('SearchView facet output retains the backend phrase and replaces only real filters', async () => {
+  const { withFilter } = await import('../dashboard/app/search-state.ts');
+  const { parseSearchQuery } = await import('../proxy/search.mjs');
+  const query = '"npm  failed  again" "keep status:failed here" -status:failed failed | stats count by tool';
+  const before = parseSearchQuery(query);
+  const after = parseSearchQuery(withFilter(query, 'outcome', 'ok'));
+  assert.deepEqual(after.text, before.text);
+  assert.deepEqual(after.filters, [{ field: 'outcome', value: 'ok', negated: false }]);
+  assert.deepEqual(after.pipe, before.pipe);
+  assert.deepEqual(after.errors, []);
+});
+
+test('histogram zoom stays inside the window used to count the displayed bucket', async () => {
+  const { createSearchState, zoomToBucket } = await import('../dashboard/app/search-state.ts');
+  const state = createSearchState('kind:call');
+  const bounds = { from: 15, to: 125 };
+  assert.deepEqual(zoomToBucket(state, 0, 60, bounds).custom, { from: 15, to: 59 });
+  assert.deepEqual(zoomToBucket(state, 60, 60, bounds).custom, { from: 60, to: 119 });
+  assert.deepEqual(zoomToBucket(state, 120, 60, bounds).custom, { from: 120, to: 125 });
+  assert.deepEqual(zoomToBucket(state, 0, 60, { from: null, to: null }).custom, { from: 0, to: 59 });
 });

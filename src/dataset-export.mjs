@@ -10,7 +10,7 @@ import { localPolicyResolver } from './traces.mjs';
 export const DATASET_SCHEMA_VERSION = '1.0.0';
 
 function parseSinceMs(raw) {
-  if (raw === undefined || raw === null || raw === '') return null;
+  if (raw === undefined || raw === null) return null;
   const text = String(raw).trim(), ms = /^\d+$/.test(text) ? Number(text) : Date.parse(text);
   const isoDay = /^(\d{4}-\d{2}-\d{2})(?:$|[Tt ])/u.exec(text)?.[1];
   const dayMs = isoDay == null ? null : Date.parse(`${isoDay}T00:00:00Z`);
@@ -150,7 +150,9 @@ export async function exportDatasetCommand({ traceId = null, since = null, provi
   if (output !== null && output !== undefined && !String(output).trim()) {
     throw new Error('Invalid --output path: value must not be empty.');
   }
-  const sinceMs = parseSinceMs(since), providerFilter = provider ? String(provider).trim().toLowerCase() : null, cleanTraceId = traceId ? String(traceId).trim() : null;
+  const sinceMs = parseSinceMs(since), providerFilter = provider ? String(provider).trim().toLowerCase() : null;
+  const cleanTraceId = traceId == null ? null : String(traceId).trim();
+  if (traceId != null && !cleanTraceId) throw new Error('Invalid trace ID: value must not be empty.');
   // The agent (Claude Code, OpenCode, Aider) is a different axis from the API
   // provider: one agent can run on several providers, and several agents can
   // share one, so #174 asks for both filters rather than one standing in for

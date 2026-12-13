@@ -20,7 +20,8 @@
  *    readable.
  *
  * False positives cost readability, so the rules are deliberately narrow:
- * git SHAs and UUIDs are never treated as secrets on their own, and the
+ * git SHAs and UUIDs are never treated as secrets on their own (only under a
+ * name that can mean nothing but a credential, like `DD_API_KEY`), and the
  * assignment rule ignores references (`$VAR`, `${VAR}`, `process.env.X`),
  * placeholders and paths.
  *
@@ -170,6 +171,28 @@ const isSpace = (c, text, idx) => c === 32 || c === 9 || c === 10 || c === 13 ||
 const isValueStop = (c, text, idx) => isSpace(c, text, idx)
   || c === 34 || c === 39 || c === 96 || c === 44 || c === 59 || c === 41 || c === 125 || c === 93 || c === 92;
 
+/**
+ * Pulls `valueEnd` back over `;`, `|` or `&` glued to the end of an unquoted
+ * value, so `-storepass X; ls` masks `X` and keeps `; ls` rather than joining
+ * the next command onto this one. Only a separator that closes the word is
+ * trimmed (followed by whitespace, a quote, a JSON escape or the end of the
+ * text): observed commands are argv joined with spaces, so `Pa55&w0rd` has no
+ * quotes to show the `&` belongs to the password, and it is masked whole.
+ */
+function trimTrailingShellSeparators(text, valueStart, valueEnd) {
+  if (valueEnd < text.length) {
+    const next = text.charCodeAt(valueEnd);
+    if (!isSpace(next, text, valueEnd) && next !== 34 && next !== 39 && next !== 96 && next !== 92) return valueEnd;
+  }
+  let end = valueEnd;
+  while (end > valueStart) {
+    const c = text.charCodeAt(end - 1);
+    if (c !== 59 && c !== 124 && c !== 38) break;
+    end -= 1;
+  }
+  return end;
+}
+
 /** Checks whether the identifier immediately before an operator contains a
  * secret-word segment (`api_key`, `token`, `password`, etc.) in O(|ident|).
  * Returns the matched prefix start index, or -1 if none. */
@@ -271,9 +294,11 @@ function redactAssignments(text, bump) {
 
     const value = text.slice(valStart, valEnd);
     const passwordish = /pass|pwd|(?:^|[_.-])pw$/i.test(text.slice(prefixStart, identEnd));
-    const secret = passwordish
+    let nameStart = prefixStart;
+    while (nameStart > scanFloor && (isAlnum(text.charCodeAt(nameStart - 1)) || isSep(text.charCodeAt(nameStart - 1)))) nameStart -= 1;
+    const secret = hexSecretUnderName(text.slice(nameStart, identEnd), value) || (passwordish
       ? looksLikeSecretValue(value, { minLength: 8, minEntropy: 2.5 })
-      : looksLikeSecretValue(value);
+      : looksLikeSecretValue(value));
     if (secret) {
       bump('secret');
       out += text.slice(outCursor, valStart) + marker('secret');
@@ -323,7 +348,8 @@ function redactSpacedFlags(text, bump) {
     // An optional quote, JSON-escaped or not, then the value.
     const qStart = j;
     while (j < n && text.charCodeAt(j) === 92) j += 1;
-    if (j < n && isQuote(text.charCodeAt(j))) j += 1;
+    const quoted = j < n && isQuote(text.charCodeAt(j));
+    if (quoted) j += 1;
     else j = qStart;
     const valStart = j;
     // Already masked: the marker's `]` would otherwise end the value early.
@@ -333,10 +359,11 @@ function redactSpacedFlags(text, bump) {
     if (text.charCodeAt(valStart) === 45) continue;
     let valEnd = valStart;
     while (valEnd < n && !isValueStop(text.charCodeAt(valEnd), text, valEnd)) valEnd += 1;
+    if (!quoted) valEnd = trimTrailingShellSeparators(text, valStart, valEnd);
     const value = text.slice(valStart, valEnd);
-    const secret = /pass|pwd/i.test(name)
+    const secret = hexSecretUnderName(text.slice(nameStart, nameEnd), value) || (/pass|pwd/i.test(name)
       ? looksLikeSecretValue(value, { minLength: 8, minEntropy: 2.5 })
-      : looksLikeSecretValue(value);
+      : looksLikeSecretValue(value));
     if (!secret) continue;
     bump('secret');
     out += text.slice(outCursor, valStart) + marker('secret');
@@ -367,9 +394,14 @@ function redactBasicAuth(text, bump) {
   const CODE_BRACKET = 91;
   const CODE_QUOTE = (c) => c === 34 || c === 39 || c === 96;
   const FLAGS = ['-u', '--user', '--proxy-user'];
-  // A quote before the program covers a tool call whose arguments are a JSON
-  // string: `{\"command\":\"curl -u u:p https://x\"}`.
-  const AUTH_PROGRAMS = /(?:^|[|;&("'`]\s*)(?:sudo\s+)?(?:curl|wget)\b/;
+  // curl and wget may be reached through an absolute path (`/usr/bin/curl`),
+  // a `.exe` suffix or quotes, and through a short list of words that only wrap
+  // a command (`time curl`, `env FOO=1 curl`, `xargs curl`, `nohup curl`,
+  // `sudo -E curl`). Reading only a bare first word missed all of these and kept
+  // the password readable. The path is bounded and takes no delimiter, so a long
+  // run of quotes or brackets cannot backtrack (see the timing test); the
+  // lookahead keeps a program whose name merely ends in curl out of it.
+  const AUTH_PROGRAMS = /(?:^|[|;&("'`]\s*)(?:(?:sudo(?:\s+-\S{1,40}){0,8}|time|env(?:\s+\w{1,40}=\S{1,80}){0,8}|xargs(?:\s+-\S{1,40}){0,8}|nohup|command|exec|nice(?:\s+-n\s+\d{1,3})?)\s+){0,4}(?:[^\s"'`(;&|]{0,200}[\/\\])?(?:curl|wget)(?:\.exe)?(?=["']?(?:\s|$))/;
   let out = '';
   let outCursor = 0;
 
@@ -444,7 +476,9 @@ function redactBasicAuth(text, bump) {
     let k = i + flag.length;
     while (k < n && (text.charCodeAt(k) === 32 || text.charCodeAt(k) === 9)) k += 1;
     if (text.charCodeAt(k) === 61) { k += 1; while (k < n && (text.charCodeAt(k) === 32 || text.charCodeAt(k) === 9)) k += 1; }
+    const valueAt = k;
     while (k < n && CODE_QUOTE(text.charCodeAt(k))) k += 1;
+    const quoted = k > valueAt;
     let colon = -1;
     for (let j = k; j < n; j += 1) {
       const v = text.charCodeAt(j);
@@ -453,7 +487,8 @@ function redactBasicAuth(text, bump) {
     }
     if (colon < 0) continue;
     const start = startOf(colon + 1, n);
-    const end = start < 0 ? -1 : endOf(start);
+    let end = start < 0 ? -1 : endOf(start);
+    if (end > start && !quoted) end = trimTrailingShellSeparators(text, start, end);
     if (end > start) mask(start, end, 'authorization');
   }
   return outCursor > 0 ? out + text.slice(outCursor) : text;
@@ -489,6 +524,12 @@ const FLAG_SECRETS = [
   { flag: '-p', programs: /^az$/, needs: /^login$/, exact: true },
   // `twine upload -u __token__ -p pypi-…`.
   { flag: '-p', programs: /^twine$/, exact: true },
+  // `gpg --passphrase VALUE` and OpenPGP's short `--passphrase`.
+  // `--passphrase-file` is a path, so the flag has to end the word.
+  { flag: '--passphrase', programs: /^(?:gpg|gpg2)$/, exact: true, quoted: true },
+  // `ssh-keygen -N NEW_PASSPHRASE`: the passphrase of the key it writes. `""`
+  // is "no passphrase" and stays readable, like a `$VAR` reference.
+  { flag: '-N', programs: /^ssh-keygen$/, exact: true, quoted: true },
   // `gh secret set NAME --body VALUE`; `secret` must be gh's subcommand, so an
   // issue titled "secret" keeps its `--body`.
   { flag: '--body', programs: /^gh$/, needs: /^secret$/, adjacent: true, exact: true },
@@ -496,6 +537,26 @@ const FLAG_SECRETS = [
   // Samba: `-U user%password`; the user stays, the part after `%` is masked.
   { flag: '-U', programs: /^(?:smbclient|rpcclient|smbcacls|smbget)$/, after: '%' },
   { flag: '--user', programs: /^(?:smbclient|rpcclient|smbcacls|smbget)$/, after: '%' },
+  // Login CLIs: `cf login -p PASSWORD`, `oc login -u NAME -p PASSWORD`.
+  { flag: '-p', programs: /^(?:cf|oc)$/, needs: /^login$/, exact: true },
+  // `ssh-keygen -P OLD_PASSPHRASE` (an empty `-N ""` is too short to mask).
+  { flag: '-P', programs: /^ssh-keygen$/, exact: true },
+  // OpenLDAP clients bind with `-w PASSWORD`; ldappasswd also takes the old (`-a`) and new (`-s`) one.
+  { flag: '-w', programs: /^ldap(?:search|modify|add|delete|passwd|whoami|compare|modrdn|exop|url)$/, exact: true },
+  { flag: '-a', programs: /^ldappasswd$/, exact: true },
+  { flag: '-s', programs: /^ldappasswd$/, exact: true },
+  // `psexec \\\\host -u NAME -p PASSWORD`, `mongosh -u NAME -p PASSWORD`, `ncftp -p PASSWORD`.
+  { flag: '-p', programs: /^(?:psexec|psexec64|psexec\.exe|psexec64\.exe|mongosh|mongo|ncftp|ncftpget|ncftpput)$/i, exact: true },
+  // Mosquitto's MQTT clients: `-P PASSWORD`.
+  { flag: '-P', programs: /^mosquitto_(?:pub|sub|rr)$/, exact: true },
+  // PuTTY's command-line tools: `plink -pw PASSWORD`, `pscp`, `psftp`.
+  { flag: '-pw', programs: /^(?:plink|pscp|psftp)(?:\.exe)?$/i, exact: true },
+  // `lftp -u NAME,PASSWORD`: the user stays, the part after `,` is masked.
+  { flag: '-u', programs: /^lftp$/, after: ',', exact: true },
+  // httpie and ApacheBench take `user:password` as one operand; the user stays.
+  { flag: '-a', programs: /^https?$/, after: ':' },
+  { flag: '--auth', programs: /^https?$/, after: ':' },
+  { flag: '-A', programs: /^ab$/, after: ':' },
   // The secret is the value of a named header, not the argument after `-H`.
   { flag: '-H', programs: /^curl$/, header: /^cookie\s*:\s*/i },
   { flag: '--header', programs: /^curl$/, header: /^cookie\s*:\s*/i },
@@ -516,7 +577,42 @@ const programOf = (word) => {
  * archive and `smbclient -U user%password` passwords, and the value of a
  * `Cookie:` header on curl. Scanned linearly; a value is masked, never a flag.
  */
-function redactFlagSecrets(text, bump) {
+// `curl -b "…"` / `--cookie "…"`: the value holds `;`, `&`, `|` and may be split
+// from the flag by a `\` continuation, so the flag scan below -- which ends a
+// command at those bytes, as it must for every other rule, and which main's
+// behaviour depends on -- never reaches it. This one pass finds the curl
+// command with its quotes and continuations intact and masks only the cookie
+// value, bare or JSON-escaped. It runs before the scan so every other rule
+// keeps its behaviour; anything already masked is skipped, so nothing is
+// counted twice.
+const CURL_COOKIE_COMMAND = /(\bcurl(?:\.exe)?\b(?:\\[\s\S]|"[^"\r\n]*"|'[^'\r\n]*'|[^\\\r\n;&|"'])*?(?<![\w-])(?:-b|--cookie)\s*=?\s*)(?:\\"([^"\r\n]{6,})\\"|"([^"\r\n]{6,})"|'([^'\r\n]{6,})'|([^\s"'&]*=[^\s"'&]{1,200}))/gd;
+
+function redactCurlCookies(text, bump) {
+  if (!text.includes('curl')) return text;
+  const out = [];
+  let last = 0;
+  CURL_COOKIE_COMMAND.lastIndex = 0;
+  for (let m; (m = CURL_COOKIE_COMMAND.exec(text)) !== null;) {
+    if (m[0].length === 0) { CURL_COOKIE_COMMAND.lastIndex += 1; continue; }
+    const group = m[2] !== undefined ? 2 : m[3] !== undefined ? 3 : m[4] !== undefined ? 4 : 5;
+    const value = m[group];
+    // A file (`-b cookies.txt`), a jar path and a `$VAR` are not the cookie.
+    if (!/[^=\s;]=[^=\s;]/.test(value)) continue;
+    if (/^\$|^\[REDACTED|\.txt$|\.jar$/.test(value)) continue;
+    // The group's own span says exactly where the value is; the quotes around
+    // it (bare or JSON-escaped) are outside that span and stay verbatim, so a
+    // `?a=b` or `&& rm -rf` after the closing quote is untouched.
+    const [from, to] = m.indices[group];
+    out.push(text.slice(last, from), marker('secret'));
+    last = to;
+    bump('secret');
+  }
+  if (!out.length) return text;
+  out.push(text.slice(last));
+  return out.join('');
+}
+
+function redactFlagSecrets(text, bump, replacement = marker('secret')) {
   const n = text.length;
   const CODE_SPACE = (c) => c === 32 || c === 9 || c === 10 || c === 13;
   const CODE_QUOTE = (c) => c === 34 || c === 39 || c === 96;
@@ -531,14 +627,30 @@ function redactFlagSecrets(text, bump) {
   let wordIndex = 0;
   let wordStart = -1;
 
+  // The rows a word names as their program, remembered per word: a long line
+  // repeats the same few words, and each is tested against the table once.
+  const rowsByWord = new Map();
+  const rowsFor = (word) => {
+    let rows = rowsByWord.get(word);
+    if (!rows) {
+      rows = [];
+      for (let r = 0; r < FLAG_SECRETS.length; r += 1) if (FLAG_SECRETS[r].programs.test(word)) rows.push(r);
+      if (rowsByWord.size < 4096) rowsByWord.set(word, rows);
+    }
+    return rows;
+  };
+  // The rows whose program this command has named, so only they are reset.
+  const named = [];
   const note = (word) => {
     if (word) {
-      for (let r = 0; r < FLAG_SECRETS.length; r += 1) {
+      for (const r of named) {
         const rule = FLAG_SECRETS[r];
         const seen = state[r];
-        if (seen.at < 0) { if (rule.programs.test(word)) seen.at = wordIndex; }
-        else if (rule.needs && !seen.needsSeen && rule.needs.test(word)
+        if (rule.needs && !seen.needsSeen && rule.needs.test(word)
           && (!rule.adjacent || wordIndex === seen.at + 1)) seen.needsSeen = true;
+      }
+      for (const r of rowsFor(word)) {
+        if (state[r].at < 0) { state[r].at = wordIndex; named.push(r); }
       }
     }
     wordIndex += 1;
@@ -547,7 +659,8 @@ function redactFlagSecrets(text, bump) {
     if (wordStart >= 0) { note(programOf(text.slice(wordStart, at))); wordStart = -1; }
   };
   const newCommand = () => {
-    for (const seen of state) { seen.at = -1; seen.needsSeen = false; }
+    for (const r of named) { state[r].at = -1; state[r].needsSeen = false; }
+    named.length = 0;
     wordIndex = 0;
   };
 
@@ -575,10 +688,11 @@ function redactFlagSecrets(text, bump) {
 
     let masked = false;
     for (let r = 0; r < FLAG_SECRETS.length && !masked; r += 1) {
-      const rule = FLAG_SECRETS[r];
-      if (!text.startsWith(rule.flag, i) || text.startsWith(`${rule.flag}-`, i)) continue;
+      // Only rows whose program this command named; the cheap test first.
       const seen = state[r];
       if (seen.at < 0) continue;
+      const rule = FLAG_SECRETS[r];
+      if (!text.startsWith(rule.flag, i) || text.startsWith(`${rule.flag}-`, i)) continue;
       // `docker login`: `-p` is a password only for this subcommand.
       if (rule.needs && !seen.needsSeen) continue;
 
@@ -624,13 +738,20 @@ function redactFlagSecrets(text, bump) {
         const strip = rule.strip.exec(text.slice(valueStart, valueStart + 8));
         if (strip) valueStart += strip[0].length;
       }
-      if (CODE_QUOTE(text.charCodeAt(valueStart))) valueStart += 1;
+      // A `quoted` rule reads to the closing quote, because its value may hold
+      // spaces: stopping at the first space left the rest of
+      // `--passphrase="correct horse battery"` in the text.
+      const quote = CODE_QUOTE(text.charCodeAt(valueStart)) ? text.charCodeAt(valueStart) : 0;
+      if (quote) valueStart += 1;
       let valueEnd = valueStart;
       while (valueEnd < n) {
         const vc = text.charCodeAt(valueEnd);
-        if (CODE_SPACE(vc) || CODE_QUOTE(vc)) break;
+        if (rule.quoted && quote) {
+          if (vc === quote || vc === 10 || vc === 13) break;
+        } else if (CODE_SPACE(vc) || CODE_QUOTE(vc)) break;
         valueEnd += 1;
       }
+      if (!quote) valueEnd = trimTrailingShellSeparators(text, valueStart, valueEnd);
       // `user%password`: only what follows the separator is the secret.
       if (rule.after) {
         // Searched inside this value only, so the scan stays linear.
@@ -640,8 +761,9 @@ function redactFlagSecrets(text, bump) {
       }
       if (valueEnd - valueStart < 6) continue;
       const value = text.slice(valueStart, valueEnd);
-      // A reference is not the secret, and masking twice would nest markers.
-      if (value[0] === '$' || value.startsWith('[REDACTED')) continue;
+      // A reference is not the secret -- `"$GPG_PASS"` is a reference too --
+      // and masking twice would nest markers.
+      if (value[0] === '$' || value.startsWith('$') || value.startsWith('[REDACTED')) continue;
       found.push([valueStart, valueEnd]);
       i = valueEnd - 1;
       masked = true;
@@ -654,7 +776,7 @@ function redactFlagSecrets(text, bump) {
   let outCursor = 0;
   for (const [start, end] of found) {
     bump('secret');
-    out += text.slice(outCursor, start) + marker('secret');
+    out += text.slice(outCursor, start) + replacement;
     outCursor = end;
   }
   return out + text.slice(outCursor);
@@ -665,6 +787,13 @@ const NPM_SECRET_KEY = /(?:_authtoken|_auth|_password|npmauthtoken|npmauthident)
 const AWS_SECRET_KEY = /(?:^|\.)aws_(?:secret_access_key|session_token)$/i;
 const GIT_SECRET_KEY = /\.[a-z0-9-]*(?:token|password|passwd|secret|smtppass|apikey)$/i;
 const RCLONE_SECRET_KEY = /^(?:pass|password|token|secret_access_key|client_secret|key|account_key|sas_url|session_token|bearer_token|api_key)$/i;
+// Flags that write a secret into a cloud secret store, where the flag's name
+// says "value", not "password": `az keyvault secret set --value`,
+// `aws ssm put-parameter --value`, `aws secretsmanager create-secret
+// --secret-string`. The subcommand is what makes the value a secret, so a read
+// (`get-parameter`, `secret show`, `--with-decryption`) stays readable.
+const WRITES_SECRET_VALUE = /\b(?:keyvault\s+secret\s+set|ssm\s+put-parameter|secretsmanager\s+(?:create|put)-secret)\b/;
+const SECRET_VALUE_FLAG = /(?<=(?:^|[\s(])(?:--value|--secret-string)(?:=|\s)\s*["']?)(?!\[REDACTED:|\$|@)[^\s"'&]{6,}/g;
 
 /**
  * Where a command's positional words hold a secret. Each handler gets the
@@ -690,19 +819,143 @@ const POSITIONAL_SECRETS = [
   } },
   // `rclone config create NAME TYPE key value …` / `config update NAME key value …`.
   { programs: /^rclone$/, takesValue: /^(?:--config|--log-file|--log-level|--cache-dir)$/, find: (w) => {
+    if (w[0] === 'obscure') return [1];
     const first = w[0] !== 'config' ? -1 : w[1] === 'create' ? 4 : w[1] === 'update' ? 3 : -1;
     const hits = [];
     if (first > 0) for (let k = first; k + 1 < w.length; k += 2) if (RCLONE_SECRET_KEY.test(w[k])) hits.push(k + 1);
     return hits;
   } },
   // `htpasswd -b[c] FILE USER PASSWORD`, `htpasswd -nb USER PASSWORD`: with
-  // -b the password is the last operand. `-C cost` / `-r rounds` take a value.
+  // -b the password is the last operand. `-B` is bcrypt and takes none, so a
+  // run that holds `B` but no lowercase `b` (`-c -B`) is not this shape --
+  // `-Bbn` and `-bcB` do hold `b` and do take one. `-C cost` / `-r rounds`
+  // take a value.
   { programs: /^htpasswd$/, takesValue: /^-[A-Za-z]*[Cr]$/, find: (w, flags) => {
     const short = flags.filter((f) => /^-[A-Za-z]+$/.test(f)).join('');
     if (!short.includes('b')) return [];
     return [short.includes('n') ? 1 : 2];
   } },
+  // `cf auth NAME PASSWORD`.
+  { programs: /^cf$/, takesValue: /^--origin$/, find: (w) => (w[0] === 'auth' ? [2] : []) },
+  // `rabbitmqctl add_user NAME PASSWORD`, `change_password NAME PASSWORD`.
+  { programs: /^rabbitmqctl$/, takesValue: /^(?:-n|--node|-t|--timeout|--vhost|-p)$/, find: (w) => (/^(?:add_user|change_password)$/.test(w[0] ?? '') ? [2] : []) },
+  // Windows `net user NAME PASSWORD [/add]` and `net use [X:] \\\\server\\share PASSWORD
+  // [/user:NAME]`. Its options start with `/`, so they are dropped here; `*` prompts.
+  { programs: /^net(?:\.exe)?$/i, find: (all) => {
+    const at = all.flatMap((word, k) => (word[0] === '/' ? [] : [k]));
+    const w = at.map((k) => all[k]);
+    let k = -1;
+    if (/^user$/i.test(w[0] ?? '') && w.length >= 3) k = 2;
+    if (/^use$/i.test(w[0] ?? '')) {
+      let share = 1;
+      if (/^(?:[a-z]:|\*|lpt\d:)$/i.test(w[share] ?? '')) share += 1;
+      if ((w[share] ?? '').startsWith('\\\\')) k = share + 1;
+    }
+    if (k < 0 || !w[k] || w[k] === '*') return [];
+    return [at[k]];
+  } },
+  // FreeRDP: `xfreerdp /u:NAME /p:PASSWORD` (and `/gp:` for the gateway); the option name stays.
+  { programs: /^(?:xfreerdp3?|wlfreerdp3?|sdl-freerdp3?|sdl3-freerdp|wfreerdp(?:\.exe)?)$/i,
+    find: (w) => w.flatMap((word, k) => (/^\/g?p:./i.test(word) ? [k] : [])),
+    span: (word) => [word.indexOf(':') + 1, word.length] },
+  // `sqlplus NAME/PASSWORD@db`: the part between `/` and `@`; `/nolog` and `/ as sysdba` have none.
+  { programs: /^(?:sqlplus|sqlldr|expdp|impdp)(?:\.exe)?$/i,
+    find: (w) => (/^[A-Za-z0-9_$#.]+\/[^@/]/.test(w[0] ?? '') ? [0] : []),
+    span: (word) => [word.indexOf('/') + 1, word.includes('@') ? word.indexOf('@') : word.length] },
+  // RMAN names each connection: `rman target sys/PASSWORD@db catalog rco/PASSWORD@rcat`
+  // (and `auxiliary`), or `target=sys/PASSWORD@db`. `target /` has no password.
+  { programs: /^rman(?:\.exe)?$/i,
+    find: (w) => w.flatMap((word, k) => (
+      /^(?:target|catalog|auxiliary)=[A-Za-z0-9_$#.]+\/[^@/]/i.test(word)
+      || (/^(?:target|catalog|auxiliary)$/i.test(w[k - 1] ?? '') && /^[A-Za-z0-9_$#.]+\/[^@/]/.test(word))
+        ? [k] : [])),
+    span: (word) => [word.indexOf('/') + 1, word.includes('@') ? word.indexOf('@') : word.length] },
+  // MinIO client: `mc alias set NAME URL ACCESS SECRET`, older `mc config host add NAME URL ACCESS SECRET`.
+  { programs: /^mc$/, find: (w) => {
+    if (w[0] === 'alias' && w[1] === 'set') return [5];
+    if (w[0] === 'config' && w[1] === 'host' && w[2] === 'add') return [6];
+    return [];
+  } },
+  // NetworkManager: `nmcli dev wifi connect SSID password PASSWORD`, `… wifi-sec.psk PASSWORD`.
+  { programs: /^nmcli$/, find: (w) => w.flatMap((word, k) => (/^(?:password|wifi-sec\.psk|802-1x\.password)$/.test(word) ? [k + 1] : [])) },
+  // `wpa_passphrase SSID PASSPHRASE`.
+  { programs: /^wpa_passphrase$/, find: (w) => [1] },
+  // `dotnet user-secrets set KEY VALUE`: the value is the second operand and
+  // the key names a setting, not a secret word, so the assignment rule misses
+  // it. `find` only sees the operands, so an option before the key
+  // (`set --project ./src/Api KEY VALUE`) is already out of the way.
+  { programs: /^dotnet$/, takesValue: /^(?:-p|--project|--id)$/, find: (w) => {
+    if (w[0] !== 'user-secrets' || w[1] !== 'set') return [];
+    return w.length >= 4 ? [3] : [];
+  } },
 ];
+
+/**
+ * Commands that read a secret from standard input, so whatever `echo`,
+ * `printf` or a `<<<` here-string feeds them is that secret:
+ * `echo PW | docker login --password-stdin`, `echo TOKEN | gh auth login
+ * --with-token`, `echo PW | sudo -S …`, `echo 'user:PW' | chpasswd`.
+ * Returns 'secret', 'userpass' (chpasswd's `user:password` lines) or null.
+ */
+const STDIN_SECRET_FLAG = /^--(?:password|passwd|token|secret)-stdin$|^--stdin-(?:password|token)$|^--with-token$/;
+const STDIN_PROGRAMS = /^(?:echo|printf|sudo|chpasswd|passwd|htpasswd|gpg2?|openssl|docker|podman|wrangler|cryptsetup|vault)$/;
+function readsSecretFromStdin(grouped) {
+  // A quoted `sh -c "docker login --password-stdin"` is one grouped word here.
+  const words = grouped.flatMap((w) => w.split(/\s+/));
+  if (words.some((w) => STDIN_SECRET_FLAG.test(w))) return 'secret';
+  // The program and at most two wrappers before it (`sudo env docker …`):
+  // each look reads the rest of the command once, so the scan stays linear.
+  for (let k = 0, looked = 0; k < words.length && looked < 3; k += 1) {
+    const name = programOf(words[k]);
+    if (!STDIN_PROGRAMS.test(name) || name === 'echo' || name === 'printf') continue;
+    looked += 1;
+    const rest = words.slice(k + 1);
+    const has = (...pair) => rest.some((w, i) => w === pair[0] && (pair.length === 1 || rest[i + 1] === pair[1]));
+    if (name === 'chpasswd') return 'userpass';
+    if (name === 'sudo') {
+      // Options come before the command; -u/-g/-p/-C/-h/-U/-r/-t/-D take a value.
+      for (let i = 0; i < rest.length && rest[i][0] === '-'; i += 1) {
+        if (rest[i] === '--stdin' || /^-[A-Za-z]*S[A-Za-z]*$/.test(rest[i])) return 'secret';
+        if (/^-[ugpChUrtD]$/.test(rest[i])) i += 1;
+      }
+    }
+    if (name === 'passwd' && has('--stdin')) return 'secret';
+    if (name === 'htpasswd' && rest.some((w) => /^-[A-Za-z]*i[A-Za-z]*$/.test(w))) return 'secret';
+    if (/^gpg2?$/.test(name) && (has('--passphrase-fd', '0') || has('--passphrase-fd=0'))) return 'secret';
+    if (name === 'openssl' && rest.some((w, i) => /^-pass(?:in|out)?$/.test(w) && /^(?:stdin|fd:0)$/.test(rest[i + 1] ?? ''))) return 'secret';
+    if ((name === 'docker' || name === 'podman') && rest[0] === 'secret' && rest[1] === 'create' && rest.slice(2).includes('-')) return 'secret';
+    if (name === 'wrangler' && has('secret', 'put')) return 'secret';
+    if (name === 'cryptsetup' && (has('--key-file', '-') || has('--key-file=-') || has('-d', '-'))) return 'secret';
+    if (name === 'vault' && rest[0] === 'login' && rest.includes('-')) return 'secret';
+  }
+  return null;
+}
+
+/**
+ * The words `echo` or `printf` prints, as [start, end] spans: echo's operands
+ * after its -n/-e/-E options, printf's arguments (or its format when it has
+ * none and no `%`). Null for anything else, or when the output is built by a
+ * command substitution, which is not the secret itself.
+ */
+function printedWords(text, words) {
+  const at = words.findIndex(([start, end]) => {
+    const name = programOf(text.slice(start, end));
+    return name === 'echo' || name === 'printf' || STDIN_PROGRAMS.test(name) || POSITIONAL_SECRETS.some((h) => h.programs.test(name));
+  });
+  if (at < 0) return null;
+  const name = programOf(text.slice(words[at][0], words[at][1]));
+  if (name !== 'echo' && name !== 'printf') return null;
+  const tail = text.slice(words[at][1], words.at(-1)[1]);
+  if (tail.includes('`') || tail.includes('$(')) return null;
+  let operands = words.slice(at + 1);
+  if (name === 'echo') {
+    while (operands.length && /^-[neE]+$/.test(text.slice(operands[0][0], operands[0][1]))) operands = operands.slice(1);
+    return operands;
+  }
+  while (operands.length && text.slice(operands[0][0], operands[0][1]) === '--') operands = operands.slice(1);
+  if (operands.length > 1) return operands.slice(1);
+  return operands.length && !text.slice(operands[0][0], operands[0][1]).includes('%') ? operands : null;
+}
 
 /**
  * Secrets a command takes as a positional argument rather than behind a flag
@@ -712,9 +965,34 @@ const POSITIONAL_SECRETS = [
  * and quotes (so a JSON-wrapped command reads like a bare one), commands on
  * `;`, `|`, `&` and newlines. One pass; each command's words are read once.
  */
-function redactPositionalSecrets(text, bump) {
+function redactPositionalSecrets(text, bump, { positional = true, stdin = true, replacement = marker('secret') } = {}) {
+  const found = positionalSecretSpans(text, { positional, stdin });
+  if (!found.length) return text;
+  found.sort((a, b) => a[0] - b[0]);
+  let out = '';
+  let outCursor = 0;
+  for (const [start, end] of found) {
+    if (start < outCursor) continue;
+    bump('secret');
+    out += text.slice(outCursor, start) + replacement;
+    outCursor = end;
+  }
+  return out + text.slice(outCursor);
+}
+
+/** The [start, end] spans redactPositionalSecrets masks. */
+function positionalSecretSpans(text, passes) {
   const n = text.length;
   const found = [];
+  // Quoted arguments read as one word. A command quoted inside one
+  // (`cf ssh app -c "npm config set …"`) is scanned on its own afterwards.
+  const grouped = new Map();
+  // Two passes over the same words. The positional pass groups a quoted
+  // argument only after a positional program, as before, so a command quoted
+  // inside `sh -c "…"` or `echo "…" >> file` is still read word by word. The
+  // stdin pass groups one after echo/printf and the stdin readers, so a fed
+  // value holding `;` or `|` stays one value.
+  const scan = (stdinPass) => {
   let words = [];
   let wordStart = -1;
   const isBoundary = (c, i) => c === 32 || c === 9 || c === 34 || c === 39 || c === 96
@@ -751,22 +1029,51 @@ function redactPositionalSecrets(text, bump) {
     words.push([start, end]);
     if (!programSeen) {
       const name = programOf(text.slice(start, end));
-      programSeen = POSITIONAL_SECRETS.some((h) => h.programs.test(name));
+      programSeen = stdinPass ? STDIN_PROGRAMS.test(name) : POSITIONAL_SECRETS.some((h) => h.programs.test(name));
     }
   };
-  const endCommand = () => {
+  // A value fed to a command that reads a secret from stdin: what the command
+  // before the pipe printed, or the command's own `<<<` here-string.
+  let printed = null;
+  const maskFed = ([start, end], kind) => {
+    if (kind === 'userpass') {
+      const colon = text.indexOf(':', start);
+      if (colon < 0 || colon >= end - 1) return;
+      start = colon + 1;
+    }
+    const value = text.slice(start, end);
+    if (end - start < 4 || MARKER.test(value) || value.startsWith('[REDACTED') || REFERENCE.test(value) || PLACEHOLDER.test(value)) return;
+    found.push([start, end]);
+  };
+  const endCommand = (pipe = false) => {
     programSeen = false;
     if (!words.length) return;
-    let handler = null;
-    let at = 0;
-    for (; at < words.length && !handler; at += 1) {
-      const name = programOf(text.slice(words[at][0], words[at][1]));
-      handler = POSITIONAL_SECRETS.find((h) => h.programs.test(name)) ?? null;
+    const fedBy = printed;
+    printed = null;
+    const texts = words.map(([start, end]) => text.slice(start, end));
+    const kind = stdinPass ? readsSecretFromStdin(texts) : null;
+    if (kind) {
+      for (const span of fedBy ?? []) maskFed(span, kind);
+      texts.forEach((w, k) => {
+        if (w === '<<<' && k + 1 < words.length) maskFed(words[k + 1], kind);
+        else if (w.startsWith('<<<') && w.length > 3) maskFed([words[k][0] + 3, words[k][1]], kind);
+      });
     }
-    if (handler) {
+    if (pipe && stdinPass) printed = printedWords(text, words);
+    if (stdinPass) { words = []; return; }
+    // The first word that names a known program, or, when its handler finds
+    // nothing, the next one: in `docker run --network net node npm config set
+    // …`, `net` is a network's name and npm owns the secret. At most four are
+    // tried, so a line of program-like words stays linear.
+    for (let at = 0, tried = 0; at < words.length && tried < 4; at += 1) {
+      const name = programOf(text.slice(words[at][0], words[at][1]));
+      const handler = POSITIONAL_SECRETS.find((h) => h.programs.test(name));
+      if (!handler) continue;
+      tried += 1;
+      const before = found.length;
       const positional = [];
       const flags = [];
-      for (let k = at; k < words.length; k += 1) {
+      for (let k = at + 1; k < words.length; k += 1) {
         const w = text.slice(words[k][0], words[k][1]);
         if (w.length > 1 && w[0] === '-') {
           flags.push(w);
@@ -776,11 +1083,18 @@ function redactPositionalSecrets(text, bump) {
       const values = positional.map((k) => text.slice(words[k][0], words[k][1]));
       for (const index of handler.find(values, flags)) {
         if (index >= positional.length) continue;
-        const [start, end] = words[positional[index]];
+        let [start, end] = words[positional[index]];
+        if (handler.span) {
+          const [from, to] = handler.span(text.slice(start, end));
+          if (from <= 0 || to <= from) continue;
+          end = start + to;
+          start += from;
+        }
         const value = text.slice(start, end);
-        if (end - start < 6 || MARKER.test(value) || REFERENCE.test(value) || PLACEHOLDER.test(value)) continue;
+        if (end - start < 6 || value.startsWith('[REDACTED') || MARKER.test(value) || REFERENCE.test(value) || PLACEHOLDER.test(value)) continue;
         found.push([start, end]);
       }
+      if (found.length > before) break;
     }
     words = [];
   };
@@ -790,6 +1104,7 @@ function redactPositionalSecrets(text, bump) {
       const quoted = quotedEnd(i);
       if (quoted) {
         pushWord(quoted.start, quoted.end);
+        if (quoted.end - quoted.start > 6) grouped.set(quoted.start, [quoted.start, quoted.end]);
         i = quoted.next - 1;
         continue;
       }
@@ -797,25 +1112,58 @@ function redactPositionalSecrets(text, bump) {
     const separator = c === 59 || c === 124 || c === 38 || c === 10 || c === 13;
     if (separator || isBoundary(c, i)) {
       if (wordStart >= 0) { pushWord(wordStart, i); wordStart = -1; }
-      if (separator) endCommand();
+      // A single `|` (or `|&`) pipes; `||` does not.
+      if (separator) endCommand(c === 124 && text.charCodeAt(i + 1) !== 124 && text.charCodeAt(i - 1) !== 124);
       continue;
     }
     if (wordStart < 0) wordStart = i;
   }
-  if (!found.length) return text;
-  found.sort((a, b) => a[0] - b[0]);
-  let out = '';
-  let outCursor = 0;
-  for (const [start, end] of found) {
-    bump('secret');
-    out += text.slice(outCursor, start) + marker('secret');
-    outCursor = end;
+  };
+  if (passes.positional) scan(false);
+  if (passes.stdin) scan(true);
+  for (const [from, to] of grouped.values()) {
+    for (const [a, b] of positionalSecretSpans(text.slice(from, to), passes)) found.push([from + a, from + b]);
   }
-  return out + text.slice(outCursor);
+  return found;
+}
+
+/** Masks secrets piped via echo/printf or fed via <<< here-strings to commands that read them from stdin. */
+export function redactStdinSecrets(text, bump = () => {}, replacement = marker('secret')) {
+  return redactPositionalSecrets(text, bump, { positional: false, stdin: true, replacement });
+}
+
+/**
+ * Only the command-structure rules: a program's own password flag
+ * (`keytool -storepass`, `zip -P`, `smbclient -U user%pw`) and a secret given
+ * as an operand (`git config github.token VALUE`, `htpasswd -b FILE USER PW`).
+ * The pull-request report keeps its own pattern list (src/report.mjs) and runs
+ * these too, so a command whose secret the trace masks is masked there as well.
+ */
+export function redactCommandSecrets(text, bump = () => {}, replacement = marker('secret')) {
+  const out = redactFlagSecrets(String(text ?? ''), bump, replacement);
+  return redactPositionalSecrets(out, bump, { positional: true, stdin: false, replacement });
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const GIT_SHA = /^[0-9a-f]{7,40}$/i;
+// A value of hex digits only, or a UUID, is still masked under a name that can
+// only mean a credential: Datadog API keys and Twilio auth tokens are 32 hex
+// digits, Heroku API keys and Postmark server tokens are UUIDs. A name that
+// could hold a commit id, a hash or a cache key (`cache_key`, `token_sha`,
+// `GIT_COMMIT`, `REQUEST_ID`) keeps such a value readable, as before.
+const HEX_SECRET = /^[0-9a-f]{32,}$/i;
+const HEX_SECRET_NAME = /(?:api|access|secret|private|auth)[_.-]?key$|(?:auth|access|api|bearer|refresh|bot|server)[_.-]?token$|secret$|passw(?:or)?d$/i;
+const NOT_A_CREDENTIAL_NAME = /hash|commit|digest|checksum|fingerprint|etag|cache|nonce|salt|(?:^|[_.-])(?:id|rev|ref)(?:[_.-]|$)/i;
+// `sha` only as a word of its own (`token_sha`, `sha256_key`, `commitSha`), so
+// `SHARED_SECRET`, `SHAREPOINT_CLIENT_SECRET` or `marshal_secret` are not
+// mistaken for a hash name.
+const SHA_NAME_SEGMENT = /(?:^|[_.-])sha(?:1|224|256|384|512)?(?:[_.-]|$)/i;
+const SHA_NAME_CAMEL = /[a-z0-9](?:Sha(?:1|224|256|384|512)?(?![a-z])|SHA(?:1|224|256|384|512)?(?![A-Za-z]))/;
+function hexSecretUnderName(name, value) {
+  return (UUID.test(value) || HEX_SECRET.test(value))
+    && HEX_SECRET_NAME.test(name) && !NOT_A_CREDENTIAL_NAME.test(name)
+    && !SHA_NAME_SEGMENT.test(name) && !SHA_NAME_CAMEL.test(name);
+}
 const REFERENCE = /^(?:\$|%|<|\{\{|process\.env|os\.environ|env\.|ENV\[)/;
 const PATHLIKE = /^(?:\.{0,2}\/|~\/|[A-Za-z]:\\|https?:\/\/)/;
 const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
@@ -993,8 +1341,13 @@ export function createRedactor({ enabled = true, envValues = [], extraPatterns =
     // After the exact .env values, so a password that is also a whole .env
     // value is already masked and is not counted twice.
     text = redactBasicAuth(text, bump);
+    text = redactCurlCookies(text, bump);
     text = redactFlagSecrets(text, bump);
     text = redactPositionalSecrets(text, bump);
+    // A cloud secret store's `--value`: only where the subcommand writes one.
+    if (WRITES_SECRET_VALUE.test(text)) {
+      text = text.replace(SECRET_VALUE_FLAG, () => { bump('secret'); return marker('secret'); });
+    }
     if (assignments) {
       text = redactSpacedFlags(text, bump);
       text = redactAssignments(text, bump);
@@ -1005,7 +1358,9 @@ export function createRedactor({ enabled = true, envValues = [], extraPatterns =
 
   function redactKeyedValue(key, input, bump) {
     if (!enabled || !key || typeof input !== 'string' || !input) return input;
-    if (MARKER.test(input) || UUID.test(input) || GIT_SHA.test(input) || REFERENCE.test(input) || PATHLIKE.test(input) || PLACEHOLDER.test(input)) return input;
+    const hexUnderSecretName = hexSecretUnderName(key, input);
+    if (MARKER.test(input) || REFERENCE.test(input) || PATHLIKE.test(input) || PLACEHOLDER.test(input)) return input;
+    if ((UUID.test(input) || GIT_SHA.test(input)) && !hexUnderSecretName) return input;
     if (/^authorization$/i.test(key)) {
       const auth = /^((?:Bearer|Basic|Token|Bot)\s+)([A-Za-z0-9._~+/=-]{8,})$/i.exec(input);
       if (auth) { bump('authorization'); return `${auth[1]}${marker('authorization')}`; }
@@ -1022,9 +1377,9 @@ export function createRedactor({ enabled = true, envValues = [], extraPatterns =
     }
     if (assignments && secretPrefixStart(key, key.length, 0) !== -1) {
       const passwordish = /pass|pwd/i.test(key);
-      const isSecret = passwordish
+      const isSecret = hexUnderSecretName || (passwordish
         ? looksLikeSecretValue(input, { minLength: 8, minEntropy: 2.5 })
-        : looksLikeSecretValue(input);
+        : looksLikeSecretValue(input));
       if (isSecret) { bump('secret'); return marker('secret'); }
     }
     return input;

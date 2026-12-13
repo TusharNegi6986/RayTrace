@@ -130,6 +130,27 @@ test('a search names the text it searched for, quoted or not', () => {
   assert.equal(describeCommand("find . -name '*.test.js'"), 'looked for files named *.test.js under .');
 });
 
+test('grep -v and -L correctly describe inverted and absent-match searches', () => {
+  // `-v` selects lines that do NOT match, so "searched for X" is wrong.
+  assert.equal(describeCommand('grep -v "^#" config.yml'), 'looked for lines not matching "^#" in config.yml');
+  assert.equal(describeCommand('rg --invert-match error app.log'), 'looked for lines not matching "error" in app.log');
+  // Combined short flags: -vl selects files whose contents do not match.
+  // -vl: files-with-matches on inverted output = files that have at least one non-matching line
+  assert.equal(describeCommand('grep -vl error src/'), 'found which files have lines not matching "error" in src/');
+  // `-L` / `--files-without-match` selects files that do NOT contain the pattern.
+  assert.equal(describeCommand('grep -L error app.log'), 'found which files do not contain "error" in app.log');
+  assert.equal(describeCommand('grep --files-without-match TODO src/'), 'found which files do not contain "TODO" in src/');
+  // Mixed-case clustered flags: -rL and -vE must be detected correctly.
+  assert.equal(describeCommand('grep -rL error src/'), 'found which files do not contain "error" in src/');
+  assert.equal(describeCommand('grep -vE "^#" config.yml'), 'looked for lines not matching "^#" in config.yml');
+  assert.equal(describeCommand('grep -Rv error src/'), 'looked for lines not matching "error" in src/');
+  // rg -L means --follow (symlinks), not --files-without-match; must not trigger noMatch.
+  assert.equal(describeCommand('rg -L TODO src/'), 'searched for "TODO" in src/');
+  // A plain search without -v or -L is unchanged.
+  assert.equal(describeCommand('grep error app.log'), 'searched for "error" in app.log');
+  assert.equal(describeCommand('grep -l error app.log'), 'found which files mention "error" in app.log');
+});
+
 test('an inline script is described as one, and what follows it still counts', () => {
   assert.equal(describeCommand('node -e "doSomethingUnusual()"'), 'ran an inline JavaScript script');
   assert.equal(describeCommand("cd /workspace; python3 - <<'E'\nprint(1)\nE\nnpm test 2>&1 | tail -15"),
@@ -403,6 +424,24 @@ test('a heredoc only makes a script when an interpreter is what runs it', () => 
   assert.equal(describeCommand("cat > f <<'E'\nx\nE\nnpm test"), 'wrote f, then ran the test script');
 });
 
+test('find says "folders" when -type d is given, not "files"', () => {
+  // `-type d` restricts matches to directories; "files" is wrong.
+  assert.equal(describeCommand('find . -type d'), 'looked for folders under .');
+  assert.equal(describeCommand('find /tmp -type d -name build'), 'looked for folders named build under /tmp');
+  assert.equal(describeCommand('find . -type d -delete'), 'deleted folders under .');
+  assert.equal(describeCommand('find . -type d -exec rm -rf {} +'), 'looked for folders under ., and ran a command on each');
+  // negated or compound type expressions are not restricted to directories: keep "files"
+  assert.equal(describeCommand('find . ! -type d'), 'looked for files under .');
+  assert.equal(describeCommand('find . -not -type d'), 'looked for files under .');
+  assert.equal(describeCommand('find . -type d -o -type f'), 'looked for files under .');
+  // -o with a single -type d still creates a compound: the OR branch may match non-dirs
+  assert.equal(describeCommand("find . -name '*.log' -o -type d"), 'looked for files named *.log under .');
+  assert.equal(describeCommand('find . -type d -name node_modules -prune -o -name "*.ts" -print'), 'looked for files named node_modules under .');
+  // -type f (or no type filter) stays as "files"
+  assert.equal(describeCommand('find . -type f -name "*.ts"'), 'looked for files named *.ts under .');
+  assert.equal(describeCommand("find . -name '*.log'"), 'looked for files named *.log under .');
+});
+
 test('find says when it ran a command on each match, not only that it looked', () => {
   // `-delete` was handled, but `-exec` also acts on what it matched. The
   // command inside cannot be settled from the text (`-exec grep -l` only
@@ -415,4 +454,52 @@ test('find says when it ran a command on each match, not only that it looked', (
     'looked for files named *.log under ., and ran a command on each');
   // A plain find is still only a look.
   assert.equal(describeCommand("find . -name '*.log'"), 'looked for files named *.log under .');
+});
+
+test('a leading option is not mistaken for the script a package manager ran', () => {
+  // `npm --prefix app run build` is a build in `app`, but the first word after
+  // the program was taken as the script, so the step read "ran the --prefix
+  // script". Options that take a value carry it along; the script is the first
+  // word that is not an option.
+  assert.equal(describeCommand('npm --prefix app run build'), 'ran the build script');
+  assert.equal(describeCommand('pnpm --filter web test'), 'ran the test script');
+  assert.equal(describeCommand('pnpm -F web test'), 'ran the test script');
+  assert.equal(describeCommand('yarn -s test'), 'ran the test script');
+  assert.equal(describeCommand('npm -w web run lint'), 'ran the lint script');
+  // An option with nothing after it names no script, so the command is shown
+  // as it was written instead of being called a script.
+  assert.equal(describeCommand('npm --version'), null);
+  // `-r` is `--recursive` and pnpm's `-w` is `--workspace-root`: both are
+  // boolean, so neither takes the next word. Only npm's `-w` names a workspace.
+  // Reading them as valued described `pnpm -r test` as nothing at all and
+  // `pnpm -w add -D typescript` as "ran the typescript script".
+  assert.equal(describeCommand('pnpm -r test'), 'ran the test script');
+  assert.equal(describeCommand('pnpm -r build'), 'ran the build script');
+  assert.equal(describeCommand('pnpm -w test'), 'ran the test script');
+  assert.equal(describeCommand('pnpm -w add -D typescript'), 'installed dependencies');
+  assert.equal(describeCommand('pnpm -w run build'), 'ran the build script');
+  // npm's `-w` does take a workspace.
+  assert.equal(describeCommand('npm -w web test'), 'ran the test script');
+  // The shapes that already worked still read the same.
+  assert.equal(describeCommand('npm test'), 'ran the test script');
+  assert.equal(describeCommand('npm install'), 'installed dependencies');
+  assert.equal(describeCommand('npm run build'), 'ran the build script');
+  assert.equal(describeCommand('npm exec vitest'), 'ran vitest (via npm exec)');
+});
+
+test('wc -m says characters and wc with no flag says lines, words and bytes', () => {
+  // `-l` is lines, `-w` words, `-c` bytes — these already worked.
+  assert.equal(describeCommand('wc -l file.txt'), 'counted the lines in file.txt');
+  assert.equal(describeCommand('wc -w file.txt'), 'counted the words in file.txt');
+  assert.equal(describeCommand('wc -c file.txt'), 'counted the bytes in file.txt');
+  // `-m` counts characters (multibyte-aware), not lines.
+  assert.equal(describeCommand('wc -m file.txt'), 'counted the characters in file.txt');
+  assert.equal(describeCommand('wc --lines file.txt'), 'counted the lines in file.txt');
+  assert.equal(describeCommand('wc --words file.txt'), 'counted the words in file.txt');
+  assert.equal(describeCommand('wc --bytes file.txt'), 'counted the bytes in file.txt');
+  assert.equal(describeCommand('wc --chars file.txt'), 'counted the characters in file.txt');
+  assert.equal(describeCommand('wc -L file.txt'), 'counted the longest line length in file.txt');
+  assert.equal(describeCommand('wc --max-line-length file.txt'), 'counted the longest line length in file.txt');
+  // No flag: wc reports all three counts; "lines" alone is misleading.
+  assert.equal(describeCommand('wc file.txt'), 'counted the lines, words and bytes in file.txt');
 });

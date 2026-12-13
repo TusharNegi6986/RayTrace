@@ -14,7 +14,7 @@ import { requestMetrics } from './request-metrics.mjs';
 import { describeCommand } from './exec-narrative.mjs';
 import { detectBuildInstallClaims } from './build-install-claims.mjs';
 import { injectionSignals, toolResultText } from './injection-check.mjs';
-import { checkFileClaims } from './file-claims.mjs';
+import { checkFileClaims, nativeFileClaimTargets } from './file-claims.mjs';
 import { evaluateCallFileViolations, loadFilePolicy } from '../src/file-policy.mjs';
 import { evaluateCallEgressViolations, loadEgressPolicy, refusedByPolicy } from '../src/egress-policy.mjs';
 import { checkTestClaims } from './test-claims.mjs';
@@ -83,6 +83,20 @@ export function nativeWritePath(call) {
   if (!args || typeof args !== 'object') return null;
   const path = args.file_path ?? args.path ?? args.notebook_path ?? args.filePath ?? null;
   return typeof path === 'string' && path.trim() ? path.trim() : null;
+}
+
+/** Whether a captured native tool result explicitly says the call worked.
+ * Native file tools have no exec to attribute, so an ordinary non-error result
+ * body is not success: only a confirmed successful status or exit code 0 is.
+ * `Result received` is ambiguous and must not corroborate a claim. */
+function capturedToolSuccess(result) {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return false;
+  if (result.is_error === true || result.status === 'failed' || result.status === 'cancelled'
+    || result.status === 'in_progress' || result.status === 'omitted' || result.omitted === true) return false;
+  if (typeof result.exit_code === 'number' && result.exit_code !== 0) return false;
+  // `toolResultStatus` says Successful only for an explicit exit code 0,
+  // a "Process exited with code 0" header, or "Script completed".
+  return toolResultStatus(result) === 'Successful';
 }
 
 export function splitExchange(row, replayReason = () => undefined, redactPreview = (value) => value) {
@@ -217,8 +231,10 @@ export async function readTraces(db, {
     const inputTokens = metrics.input_tokens ?? metrics.input ?? null;
     const outputTokens = metrics.output_tokens ?? metrics.output ?? null;
     const durationMs = metrics.durationMs ?? (Number.isFinite(elapsedMs) && elapsedMs >= 0 ? elapsedMs : null);
+    const responseModel = row.response?.payload?.model;
     trace.requests.push({ id: row.span_id, model: row.request?.payload?.model || 'unknown', startedAt: row.timestamp, completedAt: row.completed_at || null,
       ...metrics, input: metrics.input ?? inputTokens, output: metrics.output ?? outputTokens, durationMs,
+      ...(typeof responseModel === 'string' && responseModel.trim() ? { response_model: responseModel } : {}),
       input_tokens: inputTokens, output_tokens: outputTokens });
     // Rows are oldest-first, so the last request that produced text is the
     // turn's final answer, and the last completion is when the turn ended.
@@ -497,6 +513,11 @@ export async function readTraces(db, {
     const succeededForCall = (resolved, result) => (resolved.verified && resolved.kernel_confirmed
       && resolved.status !== 'running' && resolved.status !== 'unknown'
       ? resolved.status === 'completed' : reportedSuccess(result));
+
+    // Native evidence that may only clear a claim. It stays off the serialized
+    // call row so the exported shape does not grow; the claim scan below reads
+    // it from here instead.
+    const callFileEvidence = new WeakMap();
     trace.callVerifications = traceOrigins.map((origin) => {
       const real = realFor(origin);
       const resolved = factVerification(origin, real);
@@ -536,7 +557,7 @@ export async function readTraces(db, {
         egressPolicy: activeEgressPolicy,
       });
       const refused = refusedByPolicy(callFacts);   // the one witness a rule acted
-      return {
+      const entry = {
         call_id: origin.call_id,
         exchange_id: origin.exchange_id,
         name: origin.name,
@@ -588,6 +609,11 @@ export async function readTraces(db, {
         network: callNetwork,
         ...(includeActivity ? { activity: isUnique(origin) ? activityFacts.get(origin.call_id) ?? [] : [] } : {}),
       };
+      callFileEvidence.set(entry, {
+        nativeTargets: isUnique(origin) && capturedToolSuccess(callContext?.result)
+          ? nativeFileClaimTargets(origin.name, callArgs) : [],
+      });
+      return entry;
     });
     // A call's reported outcome also arrives on the evidence row built from the
     // tool result above (`trace.evidence`). Carry it onto the flat call list so
@@ -597,8 +623,9 @@ export async function readTraces(db, {
       .filter((item) => item.call_id && typeof item.succeeded === 'boolean')
       .map((item) => [item.call_id, item.succeeded]));
     for (const call of trace.callVerifications) {
-      if (call && typeof call.succeeded === 'boolean') continue;
-      if (call && succeededByCall.has(call.call_id) && NATIVE_WRITE_TOOLS.test(String(call.name ?? ''))) {
+      if (call && typeof call.succeeded !== 'boolean'
+        && succeededByCall.has(call.call_id)
+        && NATIVE_WRITE_TOOLS.test(String(call.name ?? ''))) {
         call.succeeded = succeededByCall.get(call.call_id);
       }
     }
@@ -610,21 +637,27 @@ export async function readTraces(db, {
     for (const step of trace.events) {
       if (step.title.startsWith('Tool call:')) {
         const call = trace.callVerifications.find((entry) => entry.exchange_id === step.exchange_id && entry.output_index === step.output_index);
-        if (call) precedingCalls.push({ exchangeId: step.exchange_id, call });
-        if (call?.snapshot) preceding.push({ exchangeId: step.exchange_id, snapshot: call.snapshot, at: call.snapshot.taken_at });
-        // A claim can also be corroborated by runtime file-operation evidence,
-        // or by a native file tool's own path, when no snapshot was taken
-        // (#553). These only ever clear a claim: `checkFileClaims` contradicts
-        // on snapshots alone, because a native `Edit` writes without a process
-        // and so has no runtime target to be judged against.
-        const nativePath = nativeWritePath(call);
-        if (nativePath) preceding.push({ exchangeId: step.exchange_id, path: nativePath, at: step.time });
-        else if (call?.fileTargets?.length) preceding.push({ exchangeId: step.exchange_id, files: call.fileTargets, at: step.time });
+        if (call) precedingCalls.push({ exchangeId: step.exchange_id, call, at: Date.parse(step.time), evidence: callFileEvidence.get(call) });
+        if (call?.snapshot) preceding.push({ exchangeId: step.exchange_id, snapshot: call.snapshot });
       } else if (step.title === 'Model answer') {
         let raw; try { raw = JSON.parse(step.raw); } catch { continue; }
         const answerText = extractText(raw);
-        const warnings = checkFileClaims(answerText, preceding.filter((entry) => entry.exchangeId !== step.exchange_id &&
-          Number.isFinite(Date.parse(entry.at)) && Date.parse(entry.at) <= Date.parse(step.time)));
+        const claimAt = Date.parse(step.time);
+        const snapshotsForClaim = preceding.filter((entry) => entry.exchangeId !== step.exchange_id &&
+          Number.isFinite(Date.parse(entry.snapshot.taken_at)) && Date.parse(entry.snapshot.taken_at) <= claimAt).map((entry) => entry.snapshot);
+        // Native evidence may only clear a claim, and only a call from an
+        // earlier exchange can: a later run cannot corroborate a claim the
+        // model already made. It is gated by its own time too.
+        const earlierCalls = precedingCalls.filter((entry) => entry.exchangeId !== step.exchange_id);
+        const nativeEvidence = earlierCalls.flatMap((entry) => (entry.evidence?.nativeTargets ?? [])
+          .map((target) => ({ ...target, at: entry.at, succeeded: true })));
+        const warnings = checkFileClaims(answerText, snapshotsForClaim, {
+          native: nativeEvidence,
+          workspaceRoot: policyWorkspaceRoot,
+          homeDir: policyHomeDir,
+          virtualRoots: isSandboxTrace ? ['/'] : undefined,
+          claimAt,
+        });
         if (warnings.length) step.fileClaims = warnings;
         const testWarnings = checkTestClaims(answerText, precedingCalls.filter((entry) => entry.exchangeId !== step.exchange_id).map((entry) => entry.call), inSandbox);
         if (testWarnings.length) step.testClaims = testWarnings;
@@ -663,7 +696,7 @@ export async function readTraces(db, {
     });
   }
   for(const trace of result) {
-    if(turnId && ['open','running'].includes(trace.status))trace.captureComplete=false;
+    if(turnId && ['active','open','running'].includes(trace.status))trace.captureComplete=false;
     trace.captureHealth=await db.captureHealth?.(trace.sandboxId ?? trace.id,
     {since:Date.parse(trace.startedAt),until:Date.parse(trace.endedAt)});
     trace.claimFlags = detectBuildInstallClaims(trace);

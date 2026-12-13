@@ -356,6 +356,17 @@ test('five user turns stay five turns while tool continuations share their turn'
   assert.deepEqual(all(store, 'SELECT sequence_number FROM agent_turns ORDER BY sequence_number').map((t) => t.sequence_number), [0, 1, 2, 3, 4]);
 }));
 
+test('a resumed Claude Code loop stays one turn when the prompt is resent as a plain string', () => withStore((store) => {
+  const earlier = [{ role: 'user', content: 'earlier question' }, { role: 'assistant', content: [{ type: 'text', text: 'earlier answer' }] }];
+  store.recordExchange(exchange('first', [...earlier, { role: 'user', content: [{ type: 'text', text: 'run the tests', cache_control: { type: 'ephemeral' } }] }],
+    [{ type: 'function_call', call_id: 'c1', name: 'Bash', arguments: '{}' }]));
+  store.recordExchange(exchange('answer', [...earlier, { role: 'user', content: 'run the tests' },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'Bash', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: 'failed', cache_control: { type: 'ephemeral' } }] }], []));
+  const turn = (id) => one(store, 'SELECT turn_id FROM agent_exchanges WHERE id = ?', id).turn_id;
+  assert.equal(turn('first'), turn('answer'), 'the answer stays with the call it reports on');
+}));
+
 test('catch-up jobs open no turn, so they never become the visible session', () => withStore((store) => {
   const recap = 'Write a brief catch-up for a user returning to this Codex task. In at most 40 words explain the objective. Recent conversation: User: Read package.json';
   store.recordExchange(exchange('actual', [{ role: 'user', content: 'Read package.json' }], [], { session: 'rtp-' + 'a'.repeat(32) }));
@@ -685,4 +696,54 @@ test('setEvalLabel rejects blank evidence identifiers, preserves call_id on upda
   assert.equal(updated.callId, step.callId);
   assert.equal(updated.createdAt, '2026-01-02T00:00:00.000Z');
   assert.equal(updated.updatedAt, '2026-01-02T00:00:00.000Z');
+}));
+
+test('transcript identity follows the exchange even in a shared sandbox', () => withStore(async (store, dir) => {
+  const { exportDatasetCommand } = await import('../src/dataset-export.mjs');
+  const dbPath = join(dir, 'evidence.db');
+  for (const first of ['codex', 'claude-code']) {
+    const session = first === 'codex' ? SESSION : 'rtp-' + 'a'.repeat(32);
+    for (const provider of [first, first === 'codex' ? 'claude-code' : 'codex']) {
+      const row = exchange(first + provider, [PROMPT], provider === 'codex' ? [] : [CALL], { session });
+      row.provider = provider;
+      row.route = provider === 'codex' ? 'codex-hook' : '/claude-code/v1/messages';
+      row.request.headers = provider === 'codex' ? { 'user-agent': 'Codex CLI' } : null;
+      store.recordExchange(row);
+    }
+  }
+  const sdk = exchange('sdk', [PROMPT], [CALL], { session: 'sdk' });
+  sdk.provider = 'anthropic';
+  sdk.route = '/v1/messages';
+  sdk.request.headers = { 'user-agent': 'Anthropic/JS 0.68.0' };
+  store.recordExchange(sdk);
+  const lines = [];
+  await exportDatasetCommand({ agent: 'Claude Code' }, { dbPath, env: {}, stdout: { write: chunk => lines.push(chunk) } });
+  const records = lines.join('').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+  assert.deepEqual(records.map(r => r.provider), ['claude-code', 'claude-code']);
+  assert.equal(store.search({ q: 'kind:call agent:"Claude Code"' }).total, 2);
+  assert.equal(store.search({ q: 'kind:turn agent:Codex' }).total, 2);
+
+  // Simulate the previous index on disk, including a missing agent.
+  store.db.exec("UPDATE search_events SET agent = NULL WHERE provider = 'claude-code'");
+  const reopened = openEvidenceStore(dbPath);
+  try {
+    assert.equal(reopened.search({ q: 'kind:call agent:"Claude Code"' }).total, 2);
+    assert.equal(reopened.search({ q: 'provider:anthropic agent:"Claude Code"' }).total, 0);
+  } finally { reopened.close(); }
+}));
+
+test('comparison detail is incomplete until a pending tool turn finishes', () => withStore(async (store) => {
+  const { readTraces } = await import('./trace-view.mjs');
+  store.recordExchange(exchange('pending', [PROMPT], [CALL]));
+  const turnId = one(store, "SELECT turn_id FROM agent_exchanges WHERE id = 'pending'").turn_id;
+  const detail = async () => (await readTraces(store, { turnId }))[0];
+  const pending = await detail();
+  assert.equal(pending.status, 'active');
+  assert.equal(pending.captureComplete, false);
+
+  store.recordExchange(exchange('answer', [PROMPT, CALL, RESULT(HEADER(0, 1))],
+    [{ type: 'message', content: [{ type: 'output_text', text: 'Done.' }] }]));
+  const finished = await detail();
+  assert.equal(finished.status, 'completed');
+  assert.equal(finished.captureComplete, true);
 }));

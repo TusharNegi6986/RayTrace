@@ -670,6 +670,12 @@ class CommandLineTests(unittest.TestCase):
         matcher = settings['hooks']['PreToolUse'][0]['matcher'].split('|')
         for tool in ('Bash', 'Read', 'NotebookRead', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Grep', 'Glob', 'LS'):
             self.assertIn(tool, matcher)
+        codex_hooks = json.loads(written['/etc/codex/hooks.json'].decode())
+        codex_hook = codex_hooks['hooks']['UserPromptSubmit'][0]['hooks'][0]
+        self.assertEqual(codex_hook['command'], '/usr/local/bin/node /opt/raytace-codex/hook.mjs')
+        self.assertEqual(codex_hook['timeout'], 2)
+        self.assertEqual(written['/opt/raytace-codex/hook.mjs'],
+                         (Path(__file__).parent / 'codex-hook.mjs').read_bytes())
 
     def test_read_sandbox_token_rejects_symlinks_fifos_oversized_and_injection(self):
         valid = 'tok_' + 'a1B2c3D4' * 6
@@ -785,6 +791,36 @@ class BridgeFrontTests(unittest.TestCase):
         for text in ('53', 'abc', '70000'):
             self.files['BRIDGE_FRONT'].write_text(text)
             self.assertIsNone(network.front_port())
+
+    def test_local_lima_topology_is_decoupled_from_dns_choice(self):
+        with tempfile.TemporaryDirectory() as td:
+            vm_resolv = Path(td) / 'resolv.conf'
+            with mock.patch.object(network, 'VM_RESOLV', vm_resolv):
+                self.assertFalse(network.is_local_lima())
+                # A systemd-resolved host that is not Lima must keep the gateway address.
+                vm_resolv.write_text('nameserver 10.0.0.2\n')
+                self.assertFalse(network.is_local_lima())
+                # Local Lima VM with 192.168.5.3 upstream DNS still uses Lima topology.
+                vm_resolv.write_text('nameserver 192.168.5.3\n')
+                self.assertTrue(network.is_local_lima())
+
+    def test_mechanics_bridge_falls_back_when_missing_or_empty(self):
+        with tempfile.TemporaryDirectory() as td:
+            bridge_file = Path(td) / 'bridge'
+            real_path = mechanics.Path
+            with mock.patch.object(mechanics, 'Path', lambda p: bridge_file if p == '/etc/raytace/bridge' else real_path(p)):
+                self.assertEqual(mechanics.bridge(), 'http://192.168.5.2:8799')
+                bridge_file.write_text('   \n')
+                self.assertEqual(mechanics.bridge(), 'http://192.168.5.2:8799')
+                bridge_file.write_text('http://172.30.60.1:8790\n')
+                self.assertEqual(mechanics.bridge(), 'http://172.30.60.1:8790')
+
+    def test_shell_exports_fresh_raytrace_broker(self):
+        with mock.patch.object(mechanics, 'bridge', return_value='http://192.168.5.2:8799'), \
+             mock.patch.object(mechanics.subprocess, 'run', return_value=mock.Mock(returncode=0)) as run_mock:
+            mechanics.shell('sid-1')
+        cmd = run_mock.call_args[0][0]
+        self.assertIn('export RAYTRACE_BROKER="http://192.168.5.2:8799"', cmd[-1])
 
 
 class ForwarderUpstreamTests(unittest.TestCase):

@@ -28,7 +28,7 @@ function parseIntFlag(raw, name, { fallback, min = 0, max = 200 }) {
 }
 
 function parseDateBound(raw, name, upper) {
-  if (raw === undefined || raw === null || raw === '') return null;
+  if (raw === undefined || raw === null) return null;
   const text = String(raw).trim();
   const ms = /^\d+$/.test(text) ? Number(text) : Date.parse(text);
   // Date.parse normalizes impossible dates such as February 30 to March 2.
@@ -43,9 +43,9 @@ function parseDateBound(raw, name, upper) {
 
 /** Resolves a local sandbox name or id to its session id; unknown refs pass through for raw session matching. */
 export function resolveSandboxRef(ref, boxes = registry()) {
-  if (!ref) return null;
+  if (ref == null) return null;
   const clean = String(ref).trim();
-  if (!clean) return null;
+  if (!clean) throw new TracesUsageError('Invalid --sandbox: provide a sandbox name or id.');
   if (boxes[clean]) return clean;
   const matched = Object.keys(boxes).find((id) => boxes[id]?.name === clean);
   return matched ?? clean;
@@ -207,8 +207,19 @@ export function searchCommand(query = '', {
   let result;
   try {
     if (signatures) {
-      const list = store.failureSignatures({ fromMs, toMs, session: sessionFilter, limit: boundedLimit, offset: boundedOffset });
+      // Fetch one extra row so we can distinguish "last page" from "more exist".
+      const list = store.failureSignatures({ fromMs, toMs, session: sessionFilter, limit: boundedLimit + 1, offset: boundedOffset });
       result = redactValue({ mode: 'signatures', signatures: list }, redactOpts).value;
+      // Determine hasMore and trim here, before the store closes, so both the
+      // text and JSON paths see the same page-sized array.
+      // The store clamps its SQL LIMIT to 100, so when boundedLimit === 100 the
+      // extra-row probe is silently dropped; fall back to a single-row query at
+      // the next offset to confirm whether more results exist.
+      const hasMoreDirect = result.signatures.length > boundedLimit;
+      const hasMoreProbe = !hasMoreDirect && result.signatures.length === boundedLimit
+        && store.failureSignatures({ fromMs, toMs, session: sessionFilter, limit: 1, offset: boundedOffset + boundedLimit }).length > 0;
+      result._hasMore = hasMoreDirect || hasMoreProbe;
+      result.signatures = result.signatures.slice(0, boundedLimit);
     } else {
       const sessionClause = sessionFilter
         ? `session:${/\s/.test(sessionFilter) ? `"${sessionFilter.replace(/"/g, '')}"` : sessionFilter}`
@@ -221,8 +232,9 @@ export function searchCommand(query = '', {
   }
 
   if (json) {
-    console.log(JSON.stringify(result, null, 2));
-    return result;
+    const { _hasMore: _, ...jsonResult } = result;
+    console.log(JSON.stringify(jsonResult, null, 2));
+    return jsonResult;
   }
   if (result.errors?.length) {
     for (const err of result.errors) console.error(`Warning: ${err}`);
@@ -231,9 +243,11 @@ export function searchCommand(query = '', {
     throw new Error(result.error);
   }
   if (result.mode === 'signatures') {
-    if (!result.signatures.length) { console.log('No failure signatures found.'); return result; }
-    console.log(`Failure signatures (${result.signatures.length}):\n`);
-    for (const sig of result.signatures) {
+    const hasMore = result._hasMore;
+    const page = result.signatures;
+    if (!page.length) { console.log('No failure signatures found.'); return result; }
+    console.log(`Failure signatures (${page.length}):\n`);
+    for (const sig of page) {
       const meta = [
         sig.tools?.length ? `tools: ${oneLine(sig.tools.join(', '), 120)}` : null,
         sig.exit_codes?.length ? `exits: ${sig.exit_codes.join(', ')}` : null,
@@ -241,6 +255,17 @@ export function searchCommand(query = '', {
       ].filter(Boolean).join(' · ');
       console.log(`  ${String(sig.count).padStart(3)}x  [${sig.signature.slice(0, 8)}]  ${oneLine(sig.label, 84)}`);
       if (meta) console.log(`        ${meta}`);
+    }
+    // Only print the hint when the extra-row probe confirmed more results exist.
+    // Include any active filters so the hint reproduces the same scoped query.
+    if (hasMore) {
+      const nextOffset = boundedOffset + page.length;
+      const parts = ['--signatures', '--offset', String(nextOffset)];
+      if (sandbox) parts.push('--sandbox', sandbox);
+      if (from) parts.push('--from', from);
+      if (to) parts.push('--to', to);
+      if (limit != null) parts.push('--limit', String(boundedLimit));
+      console.log(`\n(next page: ${parts.join(' ')})`);
     }
     return result;
   }
@@ -264,8 +289,12 @@ export function searchCommand(query = '', {
   }
 
   const { summary, hits, total } = result;
-  if (!hits.length) { console.log('No matching events.'); return result; }
+  if (!total) { console.log('No matching events.'); return result; }
   console.log(`Matches: ${total}  (failed: ${summary.failed}, mismatched: ${summary.mismatched}, http errors: ${summary.http_errors})\n`);
+  if (!hits.length) {
+    console.log('No events on this page. Use a smaller --offset.');
+    return result;
+  }
   for (const hit of hits) {
     const outcomeMismatch = hit.outcome_reported !== 'unknown' && hit.outcome_observed !== 'unknown' && hit.outcome_reported !== hit.outcome_observed;
     // The exit code can agree while the agent was told a different run time

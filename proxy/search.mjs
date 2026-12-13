@@ -285,7 +285,14 @@ function buildWhere(parsed, { fromMs = null, toMs = null, exclude = null } = {})
     } else if (filter.field === 'signature') {
       clauses.push(`${not}(failure_signature LIKE ? ESCAPE '\\')`); params.push(`${likeEscape(filter.value.replace(/\*/g, ''))}%`);
     } else if (filter.field === 'session') {
-      clauses.push(`${not}(session_id = ? OR session_external = ?)`); params.push(filter.value, filter.value);
+      if (filter.value.endsWith('*')) {
+        const prefix = `${likeEscape(filter.value.slice(0, -1))}%`;
+        clauses.push(`${not}(session_id LIKE ? ESCAPE '\\' OR session_external LIKE ? ESCAPE '\\')`);
+        params.push(prefix, prefix);
+      } else {
+        clauses.push(`${not}(session_id = ? OR session_external = ?)`);
+        params.push(filter.value, filter.value);
+      }
     }
     // A missing field does not match, so its negation must include the event.
     if (filter.negated && clauses.length > clauseIndex) {
@@ -326,13 +333,14 @@ function scopedWhere(parsed, range, { exclude = null } = {}) {
   return { from: baseFrom(match), where: `${where}${extra}`, params, hasText: Boolean(match) };
 }
 
+const commandText = "ltrim(replace(se.command_text, char(9), ' '))";
 const GROUP_EXPR = {
   tool: 'se.tool_name', model: 'se.model', category: 'se.category', outcome: 'se.outcome',
   status: 'se.outcome', agent: 'se.agent', sig: 'se.failure_signature',
   reported: 'se.outcome_reported', observed: 'se.outcome_observed', kind: 'se.kind',
   provider: 'se.provider', exit: 'CAST(se.exit_code AS TEXT)', exit_code: 'CAST(se.exit_code AS TEXT)',
   http: 'CAST(se.http_status AS TEXT)', http_status: 'CAST(se.http_status AS TEXT)', signature: 'se.failure_signature',
-  command: "substr(se.command_text, 1, instr(se.command_text || ' ', ' ') - 1)",
+  command: `substr(${commandText}, 1, instr(${commandText} || ' ', ' ') - 1)`,
   day: "date(se.ts_ms / 1000, 'unixepoch')",
 };
 

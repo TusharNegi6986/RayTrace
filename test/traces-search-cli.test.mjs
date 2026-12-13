@@ -146,6 +146,9 @@ test('raytrace traces and search validate arguments, handle missing DB, and sugg
   assert.equal(runCli(emptyHome, ['traces', 'extra']).status, 2);
   assert.equal(runCli(emptyHome, ['search', 'failed', '--signatures']).status, 2);
   assert.equal(runCli(emptyHome, ['search', '--from', 'not-a-date']).status, 2);
+  for (const flag of ['--from', '--to']) {
+    assert.equal(runCli(emptyHome, ['search', flag + '=']).status, 2);
+  }
   assert.equal(runCli(emptyHome, ['search', '--limit', 'abc']).status, 2);
 
   const typo1 = runCli(emptyHome, ['trces']);
@@ -203,6 +206,20 @@ test('raytrace search returns failure for fatal query errors in text and JSON', 
   assert.equal(json.status, 1);
 });
 
+test('search distinguishes an empty page from an empty result set', (t) => {
+  const home = makeFixture(t);
+  for (const offset of ['3', '4']) {
+    const args = ['search', 'kind:turn', '--offset', offset];
+    const text = runCli(home, args);
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout, /Matches: 3/);
+    assert.match(text.stdout, /No events on this page/);
+    const json = JSON.parse(runCli(home, [...args, '--json']).stdout);
+    assert.equal(json.total, 3);
+    assert.deepEqual(json.hits, []);
+  }
+});
+
 test('raytrace search keeps nonfatal warnings and empty results successful', (t) => {
   const home = makeFixture(t);
   const emptyQuery = 'tool:missing-preview-tool';
@@ -257,4 +274,49 @@ test('raytrace search --signatures --from/--to returns sample_turn and sample_ca
   assert.equal(sig.count, 1);
   assert.equal(sig.sample_turn, oldTurnId);
   assert.equal(sig.sample_call, 'call_fail');
+});
+
+test('explicit blank sandbox filters cannot expand to all recordings', (t) => {
+  const home = makeFixture(t);
+  for (const command of [['traces'], ['search'], ['search', '--signatures']]) {
+    for (const value of ['', '  ']) {
+      const child = runCli(home, [...command, '--sandbox=' + value, '--json']);
+      assert.equal(child.status, 2);
+      assert.equal(child.stdout, '');
+      assert.match(child.stderr, /--sandbox/);
+    }
+  }
+});
+
+test('raytrace search --signatures shows a next-page hint only when more results are confirmed', (t) => {
+  // The fixture has exactly 2 signatures in my-app. Fetching one extra row is how
+  // we confirm more exist without a separate COUNT query.
+  const home = makeFixture(t);
+
+  // --limit 1: probe fetches 2, gets 2 -> confirmed more -> hint shown.
+  const full = runCli(home, ['search', '--signatures', '--limit', '1']);
+  assert.equal(full.status, 0, full.stderr);
+  assert.match(full.stdout, /next page.*--signatures.*--offset 1.*--limit 1/i);
+
+  // --limit 2: probe fetches 3, gets 2 -> last page -> no hint (exact-multiple case).
+  const exact = runCli(home, ['search', '--signatures', '--limit', '2']);
+  assert.equal(exact.status, 0, exact.stderr);
+  assert.doesNotMatch(exact.stdout, /next page/i);
+
+  // --limit 100: fewer than limit returned -> no hint.
+  const all = runCli(home, ['search', '--signatures', '--limit', '100']);
+  assert.equal(all.status, 0, all.stderr);
+  assert.doesNotMatch(all.stdout, /next page/i);
+
+  // Hint includes --sandbox when a sandbox filter is active.
+  const sandboxed = runCli(home, ['search', '--signatures', '--limit', '1', '--sandbox', 'my-app']);
+  assert.equal(sandboxed.status, 0, sandboxed.stderr);
+  assert.match(sandboxed.stdout, /next page.*--sandbox/i);
+
+  // --json --limit 1: JSON output must contain exactly 1 signature, not the probe row.
+  const json1 = runCli(home, ['search', '--signatures', '--sandbox', 'my-app', '--limit', '1', '--json']);
+  assert.equal(json1.status, 0, json1.stderr);
+  const json1Data = JSON.parse(json1.stdout);
+  assert.equal(json1Data.signatures.length, 1, '--json --limit 1 must return exactly 1 signature');
+  assert.equal(json1Data._hasMore, undefined, '_hasMore must not appear in JSON output');
 });

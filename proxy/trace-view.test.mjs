@@ -318,3 +318,123 @@ test('readTraces classifies tool_call items carrying nested function.name and at
   assert.equal(toolEv.source_call.name, 'Bash');
   assert.equal(toolEv.source_call.arguments, '{"command":"npm test"}');
 });
+
+function claimRows(sandbox, callName, callArguments, answer) {
+  const request = { payload: { model: 'test', input: [] } };
+  return [
+    { span_id: 'first', trace_id: 'trace', session_id: sandbox, provider: 'test', timestamp: '2026-01-01T00:00:00Z',
+      completed_at: '2026-01-01T00:00:01Z', promptTitle: 'edit', request,
+      response: { payload: { output: [{ type: 'function_call', call_id: 'call', name: callName, arguments: callArguments }] } } },
+    { span_id: 'second', trace_id: 'trace', session_id: sandbox, provider: 'test', timestamp: '2026-01-01T00:00:03Z',
+      completed_at: '2026-01-01T00:00:04Z', promptTitle: 'edit', request,
+      response: { payload: { output: [{ type: 'message', content: answer }] } } },
+  ];
+}
+
+function claimDb(rows, extra = {}) {
+  return {
+    exchangeRows: async () => rows,
+    divergence: async () => [],
+    descendants: async () => [],
+    snapshotsForCalls: async () => new Map([['call', { taken_at: '2026-01-01T00:00:02Z', changes: [{ path: 'src/other.js' }] }]]),
+    ...extra,
+  };
+}
+
+const SANDBOX_ID = 'rtp-' + 'a'.repeat(32);
+
+test('native write evidence needs a captured result that explicitly succeeded', async () => {
+  const rows = claimRows(SANDBOX_ID, 'Write', JSON.stringify({ file_path: 'src/app.js' }), 'Updated `src/app.js`.');
+  const db = (result) => claimDb(rows, {
+    toolCallContexts: async () => new Map([['call', { tool_name: 'Write', args: { file_path: 'src/app.js' }, result }]]),
+  });
+  const flagged = (trace) => trace.events.find((event) => event.title === 'Model answer').fileClaims;
+
+  // Ordinary non-error text is only `Result received`, not an explicit
+  // success, so it cannot clear a claim.
+  let [trace] = await readTraces(db({ is_error: false, content: 'The file has been updated successfully.' }), { includeHistory: true });
+  assert.deepEqual(flagged(trace), [{ path: 'src/app.js', observedSnapshots: 1 }]);
+
+  // A stated exit code 0 is an explicit success.
+  [trace] = await readTraces(db({ is_error: false, exit_code: 0, content: 'The file has been updated successfully.' }), { includeHistory: true });
+  assert.equal(flagged(trace), undefined);
+
+  // So is a runner header that states code 0.
+  [trace] = await readTraces(db({
+    is_error: false, content: 'Wall time: 0.1 seconds\nProcess exited with code 0\nOutput:\n',
+  }), { includeHistory: true });
+  assert.equal(flagged(trace), undefined);
+
+  [trace] = await readTraces(db(null), { includeHistory: true });
+  assert.deepEqual(flagged(trace), [{ path: 'src/app.js', observedSnapshots: 1 }]);
+
+  [trace] = await readTraces(db({ is_error: true }), { includeHistory: true });
+  assert.deepEqual(flagged(trace), [{ path: 'src/app.js', observedSnapshots: 1 }]);
+});
+
+test('common file paths are accepted and corroborated by successful native edits and writes through readTraces', async () => {
+  const paths = ['README.md', 'src/App.tsx', 'src/my_file.py', '@scope/x.js'];
+
+  for (const path of paths) {
+    for (const toolName of ['Write', 'Edit']) {
+      const rows = claimRows(
+        SANDBOX_ID,
+        toolName,
+        JSON.stringify({ file_path: path }),
+        `Updated \`${path}\`.`,
+      );
+
+      const db = claimDb(rows, {
+        toolCallContexts: async () => new Map([['call', {
+          tool_name: toolName,
+          args: { file_path: path },
+          result: {
+            is_error: false,
+            exit_code: 0,
+            content: 'The file has been updated successfully.',
+          },
+        }]]),
+      });
+
+      const [trace] = await readTraces(db, { includeHistory: true });
+      assert.equal(
+        trace.events.find((event) => event.title === 'Model answer').fileClaims,
+        undefined,
+        `${toolName} should corroborate ${path}`,
+      );
+    }
+  }
+});
+
+// The review's false positive: a snapshot for src/app.js must count for a
+// claim that names only app.js, and the same whole-segment rule applies to
+// native representations of that write.
+const snapshotOf = (path) => async () => new Map([['call', {
+  taken_at: '2026-01-01T00:00:02Z', changes: [{ path }],
+}]]);
+
+test('a snapshot of src/app.js suppresses a claim for app.js through readTraces', async () => {
+  const rows = claimRows(SANDBOX_ID, 'Write', '{}', 'Updated `app.js`.');
+  const [trace] = await readTraces(claimDb(rows, { snapshotsForCalls: snapshotOf('src/app.js') }), { includeHistory: true });
+  assert.equal(trace.events.find((event) => event.title === 'Model answer').fileClaims, undefined);
+});
+
+test('a native Edit of src/app.js suppresses a claim for app.js through readTraces', async () => {
+  const rows = claimRows(SANDBOX_ID, 'Edit', JSON.stringify({ file_path: 'src/app.js' }), 'Updated `app.js`.');
+  const db = claimDb(rows, {
+    snapshotsForCalls: snapshotOf('src/other.js'),
+    toolCallContexts: async () => new Map([['call', {
+      tool_name: 'Edit', args: { file_path: 'src/app.js' },
+      result: { is_error: false, exit_code: 0, content: 'The file has been updated successfully.' },
+    }]]),
+  });
+  const [trace] = await readTraces(db, { includeHistory: true });
+  assert.equal(trace.events.find((event) => event.title === 'Model answer').fileClaims, undefined);
+});
+
+test('a snapshot of lib/ab.js does not suppress a claim for b.js through readTraces', async () => {
+  const rows = claimRows(SANDBOX_ID, 'Write', '{}', 'Updated `b.js`.');
+  const [trace] = await readTraces(claimDb(rows, { snapshotsForCalls: snapshotOf('lib/ab.js') }), { includeHistory: true });
+  assert.deepEqual(trace.events.find((event) => event.title === 'Model answer').fileClaims,
+    [{ path: 'b.js', observedSnapshots: 1 }]);
+});

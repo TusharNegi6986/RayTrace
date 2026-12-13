@@ -93,7 +93,8 @@ def image():
 def bridge():
     # The manager's model and transcript bridge as sandboxes reach it (network.py).
     path = Path('/etc/raytace/bridge')
-    return path.read_text().strip() if path.exists() else 'http://192.168.5.2:8799'
+    value = path.read_text().strip() if path.exists() else ''
+    return value or 'http://192.168.5.2:8799'
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
@@ -179,7 +180,11 @@ AGENTS = {'claude': ('Claude Code', 'claude --dangerously-skip-permissions'),
           'gemini': ('Gemini CLI', 'gemini --yolo'),
           'opencode': ('OpenCode', 'opencode --auto'),
           'hermes': ('Hermes Agent', 'hermes chat')}
-CODEX_MANAGED = b'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n'
+CODEX_MANAGED = b'''approval_policy = "never"
+sandbox_mode = "danger-full-access"
+'''
+CODEX_HOOKS = json.dumps({'hooks': {'UserPromptSubmit': [{'hooks': [{'type': 'command',
+    'command': '/usr/local/bin/node /opt/raytace-codex/hook.mjs', 'timeout': 2}]}]}}, indent=2).encode() + b'\n'
 # OpenCode's system config (/etc/opencode, which a project file cannot widen):
 # its two wire formats both reach the bridge, whose relay holds the token and
 # names the sandbox, and its tool approvals are allowed because the sandbox is
@@ -341,10 +346,13 @@ def install_claude_hooks(container, hook):
     # Needs the container running. Files an older install left node-owned
     # are emptied by node, then their directories removed by root.
     subprocess.run(['docker', 'exec', '-u', '1000', container, 'sh', '-c',
-        'rm -rf /opt/raytace-claude/* /etc/claude-code/* /etc/codex/* /etc/hermes/*'], stderr=subprocess.DEVNULL)
+        'rm -rf /opt/raytace-claude/* /opt/raytace-codex/* /etc/claude-code/* /etc/codex/* /etc/hermes/*'], stderr=subprocess.DEVNULL)
     tok = _read_sandbox_token(container)
-    for path, content in (('/opt/raytace-claude/hook.mjs', hook), ('/etc/claude-code/managed-settings.json', settings),
+    codex_hook = (Path(__file__).resolve().parents[1] / 'codex-hook.mjs').read_bytes()
+    for path, content in (('/opt/raytace-claude/hook.mjs', hook), ('/opt/raytace-codex/hook.mjs', codex_hook),
+                          ('/etc/claude-code/managed-settings.json', settings),
                           ('/etc/codex/managed_config.toml', CODEX_MANAGED),
+                          ('/etc/codex/hooks.json', CODEX_HOOKS),
                           ('/etc/opencode/opencode.json', opencode_config(bridge(), tok)),
                           ('/etc/hermes/config.yaml', hermes_config(bridge(), tok))):
         write_as_root(container, path, content)
@@ -1408,15 +1416,16 @@ def shell(sid, agent=None, env_file=None):
     that agent first, without approval prompts. With `env_file`, passes that
     host file to `docker exec --env-file` for this session only. Returns the
     shell's exit code. Exiting never stops or removes the sandbox."""
-    line = f'export GEMINI_CLI_TRUST_WORKSPACE=true; if [ -f /home/node/.raytace/sandbox-token ]; then export GOOGLE_GEMINI_BASE_URL="{bridge()}/raytace/gemini/$(cat /home/node/.raytace/sandbox-token)"; fi; '
+    bridge_url = bridge()
+    line = f'export RAYTRACE_BROKER="{bridge_url}" GEMINI_CLI_TRUST_WORKSPACE=true; if [ -f /home/node/.raytace/sandbox-token ]; then export GOOGLE_GEMINI_BASE_URL="{bridge_url}/raytace/gemini/$(cat /home/node/.raytace/sandbox-token)"; fi; '
     line += 'if [ -f /home/node/.raytace-codex/config.toml ]; then export CODEX_HOME=/home/node/.raytace-codex; fi; '
     if agent == 'opencode':
-        line += f'if [ -f /home/node/.raytace/sandbox-token ]; then OC_URL="{bridge()}/raytace/opencode/$(cat /home/node/.raytace/sandbox-token)/v1"; export OPENAI_BASE_URL="$OC_URL" ANTHROPIC_BASE_URL="$OC_URL"; fi; '
+        line += f'if [ -f /home/node/.raytace/sandbox-token ]; then OC_URL="{bridge_url}/raytace/opencode/$(cat /home/node/.raytace/sandbox-token)/v1"; export OPENAI_BASE_URL="$OC_URL" ANTHROPIC_BASE_URL="$OC_URL"; fi; '
     if agent == 'hermes':
         line += (
             f'if [ -f /home/node/.raytace/sandbox-token ]; then '
             f'HERMES_TOK="$(cat /home/node/.raytace/sandbox-token)"; '
-            f'HERMES_URL="{bridge()}/raytace/hermes/${{HERMES_TOK}}/v1"; '
+            f'HERMES_URL="{bridge_url}/raytace/hermes/${{HERMES_TOK}}/v1"; '
             f'export OPENAI_BASE_URL="$HERMES_URL"; '
             f'if [ -f /etc/hermes/config.yaml ]; then '
             f'mkdir -p -m 700 /home/node/.raytace-hermes && cp /etc/hermes/config.yaml /home/node/.raytace-hermes/config.yaml && chmod 600 /home/node/.raytace-hermes/config.yaml && export HERMES_HOME=/home/node/.raytace-hermes; fi; '
